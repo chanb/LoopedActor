@@ -315,11 +315,12 @@ class FPRMMemHaltActorValue(nn.Module):
         )
         self.latent_init = make_latent_init(self.config)
         # The critic: the plain FPRM model (own parameters) for a fixed value_iters core calls; only its value is used.
+        # When cell_rope=True with cell_pos_embed=False, keep learned cell_pos_embed on the critic so it retains positions.
         self.critic = FPRMThinkerActorValue(
             m=self.m, n=self.n, config=self.config, max_think_iters=self.value_iters, min_think_iters=self.value_iters,
             halt_criterion='latent_residual', halt_residual_thresh=-1.0, output_dim_1=1,  # its logits are unused
             output_dim_2=self.output_dim_2, obs_channels=self.obs_channels, action_head='readout',
-            cell_pos_embed=self.cell_pos_embed,
+            cell_pos_embed=self.cell_pos_embed or (self.cell_rope and self.tokenizer == 'cell'),
             tokenizer=self.tokenizer, tokenizer_conv_features=self.tokenizer_conv_features,
         )
 

@@ -364,9 +364,13 @@ def test_cell_rope_breaks_cell_symmetry(rope):
                                 value_iters=2, output_dim_1=4, obs_channels=9, action_head='readout',
                                 cell_rope=rope)
     params = net.init(jax.random.PRNGKey(0), x)['params']
+    assert 'cell_pos_embed' not in params
+    assert ('cell_pos_embed' in params['critic']) == rope
     params = jax.tree_util.tree_map(lambda a: a + 0.3 * jax.random.normal(jax.random.PRNGKey(1), a.shape), params)
-    logits = _intermediates(net, params, x)['logits']
+    inter = _intermediates(net, params, x)
+    logits, value = inter['logits'], inter['value']
     assert jnp.allclose(logits[0], logits[1], atol=1e-5) != rope  # equal up to float summation order
+    assert jnp.allclose(value[0], value[1], atol=1e-5) != rope
 
 
 def test_rope_2d_relative():
