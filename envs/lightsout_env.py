@@ -47,6 +47,7 @@ def default_config() -> config_dict.ConfigDict:
         step_penalty=0.0,          # 0 = sparse reward (Stoix)
         solve_reward=1.0,
         optimal_horizon=False,     # terminate unsolved episodes after dist steps (needs an invertible press matrix)
+        max_mistakes=-1,           # >= 0: terminate unsolved episodes after dist + 2 * max_mistakes steps (0 = optimal_horizon)
     )
 
 
@@ -85,8 +86,13 @@ class LightsOutEnv:
         self.threshold = int(self.grid_size * config.difficulty_threshold)
         assert 1 < self.threshold < self.grid_size, (self.threshold, self.grid_size)
         self.press = press_matrix(self.m, self.n)
-        assert not config.get('optimal_horizon', False) or gf2_rank(self.press) == self.grid_size, \
-            f'optimal_horizon needs an invertible press matrix (dist = the optimal presses), {self.m}x{self.n} has a null space'
+        max_mistakes = int(config.get('max_mistakes', -1))
+        self._per_episode_slack = (
+            2 * max_mistakes if max_mistakes >= 0
+            else (0 if config.get('optimal_horizon', False) else None)
+        )
+        assert self._per_episode_slack is None or gf2_rank(self.press) == self.grid_size, \
+            f'optimal_horizon/max_mistakes needs an invertible press matrix (dist = the optimal presses), {self.m}x{self.n} has a null space'
 
     @property
     def action_size(self): return self.grid_size
@@ -144,7 +150,10 @@ class LightsOutEnv:
         cfg = self._config
         reward = cfg.solve_reward * success - cfg.step_penalty
         new_data = LightsOutData(grid=new_grid, goal=d.goal, dist=d.dist, t=d.t + 1)
-        done = jnp.maximum(success, (new_data.t >= d.dist).astype(jnp.float32)) if cfg.get('optimal_horizon', False) else success
+        done = (
+            jnp.maximum(success, (new_data.t >= d.dist + self._per_episode_slack).astype(jnp.float32))
+            if self._per_episode_slack is not None else success
+        )
         return State(
             data=new_data, obs=new_grid, reward=reward, done=done,
             metrics={**state.metrics, 'success': success, 'reward': reward},

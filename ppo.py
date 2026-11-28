@@ -73,6 +73,7 @@ class Args:
     lightsout_episode_length: int = 6     # lightsout-*: steps per episode (training resets and eval/train_* episodes)
     lightsout_eval_episode_length: int = 0  # lightsout-*: steps per held-out (eval/test_*) episode; 0 = lightsout_episode_length
     lightsout_optimal_horizon: bool = False  # lightsout-*: an unsolved episode terminates (reward 0) after the optimal number of presses
+    lightsout_max_mistakes: int = -1         # lightsout-*: >= 0 terminates unsolved episodes after dist + 2 * this steps (equal mistakes on train & eval)
     lightsout_difficulty_threshold: float = 0.5  # lightsout-*: train goals need < int(m*n*this) presses, eval goals >= it
     minatar_episode_length: int = 1000    # minatar-*: steps per episode (time-out = truncation)
     slidingpuzzle_episode_length: int = 40        # slidingpuzzle-*: steps per episode (training resets and eval/train_* episodes)

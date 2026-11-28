@@ -164,6 +164,10 @@ case "${OPTIMAL_HORIZON:-0}" in
   1) ARM_FLAGS+=(--lightsout_optimal_horizon); RUN+="_opth" ;;
   *) echo "OPTIMAL_HORIZON must be 0 or 1, got $OPTIMAL_HORIZON"; exit 1 ;;
 esac
+if [[ -n "${MAX_MISTAKES:-}" ]]; then
+  [[ "$MAX_MISTAKES" =~ ^[0-9]+$ ]] || { echo "MAX_MISTAKES must be an integer >= 0, got $MAX_MISTAKES"; exit 1; }
+  ARM_FLAGS+=(--lightsout_max_mistakes="$MAX_MISTAKES"); RUN+="_mm${MAX_MISTAKES}"
+fi
 [[ "$MLP_ROUND_TO" =~ ^[1-9][0-9]*$ ]] || { echo "MLP_ROUND_TO must be a positive integer, got $MLP_ROUND_TO"; exit 1; }
 [[ "$MLP_ROUND_TO" != 256 ]] && { ARM_FLAGS+=(--mlp_round_to="$MLP_ROUND_TO"); RUN+="_mr${MLP_ROUND_TO}"; }
 case "$COMPUTE_DTYPE" in

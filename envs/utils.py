@@ -45,8 +45,13 @@ def make_env(args):
         config.episode_length = getattr(args, 'lightsout_episode_length', 6)
         config.difficulty_threshold = getattr(args, 'lightsout_difficulty_threshold', 0.5)
         config.optimal_horizon = getattr(args, 'lightsout_optimal_horizon', False)
+        config.max_mistakes = getattr(args, 'lightsout_max_mistakes', -1)
         # Held-out (eval_reset) episodes: 0 = the training episode length.
         config.eval_episode_length = getattr(args, 'lightsout_eval_episode_length', 0) or config.episode_length
+        if config.max_mistakes >= 0:
+            threshold = int(config.m * config.n * config.difficulty_threshold)
+            config.episode_length = max(config.episode_length, threshold - 1 + 2 * config.max_mistakes)
+            config.eval_episode_length = max(config.eval_episode_length, config.m * config.n - 1 + 2 * config.max_mistakes)
         return LightsOutEnv, config
     ma = re.fullmatch(r"minatar-([a-z_]+)", args.env_id)  # minatar-<asterix|breakout|freeway|seaquest|space_invaders>
     if ma is not None:
