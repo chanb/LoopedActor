@@ -60,25 +60,23 @@ def make_env(args):
         config.game = ma.group(1)
         config.episode_length = getattr(args, 'minatar_episode_length', 1000)
         return MinAtarEnv, config
-    # slidingpuzzle-<N>x<N> (procedural scrambles) or slidingpuzzle-<N>x<N>-<train_split>-<eval_split> (level banks)
+    # slidingpuzzle-<N>x<N>[-<train_split>-<eval_split>] (level banks; defaults to train-test)
     sp = re.fullmatch(r"slidingpuzzle-(\d+)x(\d+)(?:-([a-z0-9_]+)-([a-z0-9_]+))?", args.env_id)
     if sp is not None:
         if sp.group(1) != sp.group(2):
             raise ValueError(f"slidingpuzzle needs a square board, got {args.env_id}")
-        from envs.slidingpuzzle_env import SlidingPuzzleEnv, default_config as slidingpuzzle_config
+        from envs.slidingpuzzle_env import SlidingPuzzleEnv, bank_max_moves, default_config as slidingpuzzle_config
         config = slidingpuzzle_config()
         config.grid_size = int(sp.group(1))
-        config.train_split, config.eval_split = sp.group(3) or '', sp.group(4) or ''
+        config.train_split, config.eval_split = sp.group(3) or 'train', sp.group(4) or 'test'
         config.episode_length = getattr(args, 'slidingpuzzle_episode_length', 40)
-        config.num_random_moves = getattr(args, 'slidingpuzzle_num_random_moves', 10)
-        config.min_random_moves = getattr(args, 'slidingpuzzle_min_random_moves', 0)
-        config.random_moves_zipf = getattr(args, 'slidingpuzzle_random_moves_zipf', 0.0)
         config.optimal_horizon = getattr(args, 'slidingpuzzle_optimal_horizon', False)
-        assert config.min_random_moves <= config.num_random_moves, (config.min_random_moves, config.num_random_moves)
-        eval_moves = getattr(args, 'slidingpuzzle_eval_num_random_moves', 0)
-        config.eval_num_random_moves = eval_moves if eval_moves > 0 else config.num_random_moves
-        # Evaluation-scramble (eval_reset) episodes: 0 = the training episode length.
+        config.max_mistakes = getattr(args, 'slidingpuzzle_max_mistakes', -1)
+        # Evaluation (eval_reset) episodes: 0 = the training episode length.
         config.eval_episode_length = getattr(args, 'slidingpuzzle_eval_episode_length', 0) or config.episode_length
+        if config.max_mistakes >= 0:
+            config.episode_length = max(config.episode_length, bank_max_moves(config.grid_size, config.train_split) + 2 * config.max_mistakes)
+            config.eval_episode_length = max(config.eval_episode_length, bank_max_moves(config.grid_size, config.eval_split) + 2 * config.max_mistakes)
         return SlidingPuzzleEnv, config
     raise ValueError(f"Environment {args.env_id} not supported (expected sokoban-<train>-<eval>, "
                      f"rushhour-<train>-<eval>, lightsout-<m>x<n>, minatar-<game> or slidingpuzzle-<N>x<N>[-<train>-<eval>])")

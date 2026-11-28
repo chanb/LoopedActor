@@ -72,7 +72,7 @@ def test_slidingpuzzle_optimal_solve_rewarded():
 
 def test_slidingpuzzle_needs_bank():
     c = slidingpuzzle_env.default_config()
-    c.optimal_horizon = True
+    c.train_split = ''
     with pytest.raises(AssertionError):
         slidingpuzzle_env.SlidingPuzzleEnv(c)
 
@@ -81,7 +81,7 @@ def test_lightsout_cut_and_optimal_solve():
     env = EpisodeWrapper(_lo(True), 20)
     key = jax.random.PRNGKey(0)
     # the presses that generated the goal (as reset_with_dist draws them)
-    order = np.asarray(jax.random.permutation(jax.random.split(key)[1], 20))
+    order = np.asarray(jax.random.permutation(jax.random.split(jax.random.split(key)[1])[1], 20))
     s = env.env.reset_with_dist(key, jnp.asarray(3))
     s = s.replace(info={**s.info, 'steps': jnp.zeros((), jnp.int32), 'truncation': jnp.zeros(())})
     assert _run(env, s, order[:3])[-1] == (1.0, 1.0, 0.0)  # optimal: solved and rewarded

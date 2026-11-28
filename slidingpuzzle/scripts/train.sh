@@ -5,18 +5,12 @@
 # Optional environment variables:
 #   GRID=N              board size N x N (default 3 = 8-puzzle)
 #   EPISODE_LENGTH=N    steps per training episode (default 40; also used by the eval/train_* episodes)
-#   EVAL_EPISODE_LENGTH=N  steps per evaluation-scramble (eval/test_*) episode (default EPISODE_LENGTH)
-#   OPTIMAL_HORIZON=1   BANK only: an unsolved episode terminates (reward 0) once it has taken the board's optimal
+#   EVAL_EPISODE_LENGTH=N  steps per evaluation (eval/test_*) episode (default EPISODE_LENGTH)
+#   OPTIMAL_HORIZON=1   an unsolved episode terminates (reward 0) once it has taken the board's optimal
 #                       number of moves, so only optimal solutions are rewarded (_opth; default 0)
-#   BANK=<train>-<eval>  draw training / evaluation boards from the level banks data/slidingpuzzle/<N>x<N>/<split>.npz
-#                       instead of scrambling (e.g. train-test; _bank<train>-<eval>; *_RANDOM_MOVES are then unused)
-#   NUM_RANDOM_MOVES=K  training scramble length (random walk of the blank; default 100)
-#   MIN_RANDOM_MOVES=k  > 0: each training scramble's length is drawn uniformly from [k, NUM_RANDOM_MOVES]
-#                       (eval/test_* scrambles stay fixed at EVAL_NUM_RANDOM_MOVES; eval/train_* episodes use the mix;
-#                       default 0 = fixed length)
-#   RANDOM_MOVES_ZIPF=s  MIN_RANDOM_MOVES > 0: draw the length with p(k) ∝ k^-s instead of uniformly (default 0 = uniform;
-#                       s = 1 puts ~half of [1, 200] on k <= 10; s < 0 favours long scrambles, s = -1: p(k) ∝ k)
-#   EVAL_NUM_RANDOM_MOVES=K  evaluation scramble length (default 200)
+#   MAX_MISTAKES=k      >= 0: terminate unsolved episodes after opt + 2 * k steps (equal mistake budget on
+#                       train & eval; auto-raises episode lengths; _mm<k>; default -1 = off)
+#   BANK=<train>-<eval>  level bank splits data/slidingpuzzle/<N>x<N>/<split>.npz (default train-test)
 #   DISCOUNT_ACT=g      per-decision discount (default 0.99)
 #   DISCOUNT_COMPUTE=g  per-extra-think-iteration discount (default 0.999; 1.0 = standard return;
 #                       = DISCOUNT_ACT gives the RAMDP return)
@@ -113,8 +107,8 @@
 #
 set -euo pipefail
 ARM="${1:?arm}"; SEED="${2:?seed}"; OUT="${3:-exp/slidingpuzzle}"; DEVICE="${4:-0}";
-GRID="${GRID:-3}"; BANK="${BANK:-}"; EPISODE_LENGTH="${EPISODE_LENGTH:-40}"; EVAL_EPISODE_LENGTH="${EVAL_EPISODE_LENGTH:-$EPISODE_LENGTH}"
-NUM_RANDOM_MOVES="${NUM_RANDOM_MOVES:-100}"; MIN_RANDOM_MOVES="${MIN_RANDOM_MOVES:-0}"; RANDOM_MOVES_ZIPF="${RANDOM_MOVES_ZIPF:-0}"; EVAL_NUM_RANDOM_MOVES="${EVAL_NUM_RANDOM_MOVES:-200}"
+GRID="${GRID:-3}"; BANK="${BANK:-train-test}"; EPISODE_LENGTH="${EPISODE_LENGTH:-40}"; EVAL_EPISODE_LENGTH="${EVAL_EPISODE_LENGTH:-$EPISODE_LENGTH}"
+MAX_MISTAKES="${MAX_MISTAKES:--1}"
 DISCOUNT_ACT="${DISCOUNT_ACT:-0.99}"; DISCOUNT_COMPUTE="${DISCOUNT_COMPUTE:-0.999}"
 MAX_THINK_ITERS="${MAX_THINK_ITERS:-16}"; VALUE_ITERS="${VALUE_ITERS:-$MAX_THINK_ITERS}"; POLICY_PARAM="${POLICY_PARAM:-last}"; LOGIT_SUM_STOP_GRAD="${LOGIT_SUM_STOP_GRAD:-0}"; MIX_WEIGHT_STOP_GRAD="${MIX_WEIGHT_STOP_GRAD:-0}"; NUM_BLOCKS="${NUM_BLOCKS:-16}"; THOUGHT_NORM="${THOUGHT_NORM:-0}"
 MLP_ROUND_TO="${MLP_ROUND_TO:-256}"; EXPANSION="${EXPANSION:-4}"; COMPUTE_DTYPE="${COMPUTE_DTYPE:-float32}"; DYNAMIC_LOSS_SCALE="${DYNAMIC_LOSS_SCALE:-1}"; TARGET_KL="${TARGET_KL:-0}"; WEIGHT_DECAY="${WEIGHT_DECAY:-0}"; NUM_EPOCHS="${NUM_EPOCHS:-4}"
@@ -252,8 +246,8 @@ case "${XSA:-0}" in
 esac
 [[ "$GRID" =~ ^[0-9]+$ ]] || { echo "GRID must be an integer N (board N x N), got $GRID"; exit 1; }
 [[ "$GRID" != 3 ]] && RUN+="_g${GRID}"
-[[ -z "$BANK" || "$BANK" =~ ^[a-z0-9_]+-[a-z0-9_]+$ ]] || { echo "BANK must be <train>-<eval>, got $BANK"; exit 1; }
-[[ -n "$BANK" ]] && RUN+="_bank${BANK}"
+[[ "$BANK" =~ ^[a-z0-9_]+-[a-z0-9_]+$ ]] || { echo "BANK must be <train>-<eval>, got $BANK"; exit 1; }
+[[ "$BANK" != "train-test" ]] && RUN+="_bank${BANK}"
 [[ "$EPISODE_LENGTH" != 40 ]] && RUN+="_el${EPISODE_LENGTH}"
 [[ "$EVAL_EPISODE_LENGTH" != "$EPISODE_LENGTH" ]] && RUN+="_eel${EVAL_EPISODE_LENGTH}"
 case "${OPTIMAL_HORIZON:-0}" in
@@ -261,16 +255,8 @@ case "${OPTIMAL_HORIZON:-0}" in
   1) ARM_FLAGS+=(--slidingpuzzle_optimal_horizon); RUN+="_opth" ;;
   *) echo "OPTIMAL_HORIZON must be 0 or 1, got $OPTIMAL_HORIZON"; exit 1 ;;
 esac
-[[ "$NUM_RANDOM_MOVES" != 100 ]] && RUN+="_rm${NUM_RANDOM_MOVES}"
-[[ "$MIN_RANDOM_MOVES" =~ ^[0-9]+$ ]] && (( MIN_RANDOM_MOVES <= NUM_RANDOM_MOVES )) \
-  || { echo "MIN_RANDOM_MOVES must be an integer in [0, NUM_RANDOM_MOVES=$NUM_RANDOM_MOVES], got $MIN_RANDOM_MOVES"; exit 1; }
-(( MIN_RANDOM_MOVES > 0 )) && { ARM_FLAGS+=(--slidingpuzzle_min_random_moves="$MIN_RANDOM_MOVES"); RUN+="_rmin${MIN_RANDOM_MOVES}"; }
-awk -v s="$RANDOM_MOVES_ZIPF" 'BEGIN { exit !(s + 0 == s) }' || { echo "RANDOM_MOVES_ZIPF must be a number, got $RANDOM_MOVES_ZIPF"; exit 1; }
-if awk -v s="$RANDOM_MOVES_ZIPF" 'BEGIN { exit !(s != 0) }'; then
-  (( MIN_RANDOM_MOVES > 0 )) || { echo "RANDOM_MOVES_ZIPF != 0 needs MIN_RANDOM_MOVES > 0"; exit 1; }
-  ARM_FLAGS+=(--slidingpuzzle_random_moves_zipf="$RANDOM_MOVES_ZIPF"); RUN+="_rzipf${RANDOM_MOVES_ZIPF}"
-fi
-[[ "$EVAL_NUM_RANDOM_MOVES" != 200 ]] && RUN+="_erm${EVAL_NUM_RANDOM_MOVES}"
+[[ "$MAX_MISTAKES" =~ ^-?[0-9]+$ ]] && (( MAX_MISTAKES >= -1 )) || { echo "MAX_MISTAKES must be an integer >= -1, got $MAX_MISTAKES"; exit 1; }
+(( MAX_MISTAKES >= 0 )) && { ARM_FLAGS+=(--slidingpuzzle_max_mistakes="$MAX_MISTAKES"); RUN+="_mm${MAX_MISTAKES}"; }
 [[ "$MLP_ROUND_TO" =~ ^[1-9][0-9]*$ ]] || { echo "MLP_ROUND_TO must be a positive integer, got $MLP_ROUND_TO"; exit 1; }
 awk -v x="$EXPANSION" 'BEGIN { exit !(x + 0 == x && x > 0) }' || { echo "EXPANSION must be > 0, got $EXPANSION"; exit 1; }
 [[ "$EXPANSION" != 4 ]] && { ARM_FLAGS+=(--fprm_expansion="$EXPANSION"); RUN+="_x${EXPANSION}"; }
@@ -307,8 +293,7 @@ ARM_FLAGS+=(--discount_act="$DISCOUNT_ACT" --discount_compute="$DISCOUNT_COMPUTE
 RUN+="_s${SEED}"
 [[ "${PRINT_RUN_DIR:-0}" == 1 ]] && { echo "$OUT/${RUN}"; exit 0; }   # just print the run directory (slurm/submit_mem.sh)
 # Every hyperparameter flag except the seed; hashed into the wandb group.
-HPARAM_FLAGS=(--env_id="slidingpuzzle-${GRID}x${GRID}${BANK:+-$BANK}" --slidingpuzzle_episode_length="$EPISODE_LENGTH" --slidingpuzzle_eval_episode_length="$EVAL_EPISODE_LENGTH"
-  --slidingpuzzle_num_random_moves="$NUM_RANDOM_MOVES" --slidingpuzzle_eval_num_random_moves="$EVAL_NUM_RANDOM_MOVES"
+HPARAM_FLAGS=(--env_id="slidingpuzzle-${GRID}x${GRID}-${BANK}" --slidingpuzzle_episode_length="$EPISODE_LENGTH" --slidingpuzzle_eval_episode_length="$EVAL_EPISODE_LENGTH"
   --fprm_num_layers=2 --max_grad_norm=1.0
   --num_envs=1024 --rollout_length=64 --num_minibatches_per_rollout=64 --num_epochs_per_rollout="$NUM_EPOCHS"
   --num_timesteps="$NUM_TIMESTEPS" --num_eval_steps=100 --num_reset_steps=100 --num_eval_envs=256
