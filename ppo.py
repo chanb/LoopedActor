@@ -61,7 +61,7 @@ class Args:
     save_checkpoint: bool = True
 
     # environment
-    env_id: str = 'sokoban-unfiltered_train-unfiltered_valid'  # sokoban-<train>-<eval> | rushhour-<train>-<eval> | lightsout-<m>x<n> | minatar-<game> | slidingpuzzle-<N>x<N>[-<train>-<eval>]
+    env_id: str = 'sokoban-unfiltered_train-unfiltered_valid'  # sokoban-<train>-<eval> | rushhour-<train>-<eval> | lightsout-<m>x<n> | minatar-<game> | slidingpuzzle-<N>x<N>[-<train>-<eval>] | maze-<N>x<N>[-<train>-<eval>]
     num_envs: int = 2048
     num_eval_envs: int = 128
     sokoban_max_train_levels: int = 0     # sokoban-*: cap on training levels (0 = whole split)
@@ -80,6 +80,12 @@ class Args:
     slidingpuzzle_eval_episode_length: int = 0    # slidingpuzzle-*: steps per evaluation (eval/test_*) episode; 0 = slidingpuzzle_episode_length
     slidingpuzzle_optimal_horizon: bool = False   # slidingpuzzle-*: an unsolved episode terminates (reward 0) after the board's optimal length
     slidingpuzzle_max_mistakes: int = -1          # slidingpuzzle-*: >= 0 terminates unsolved episodes after opt + 2 * this steps (equal mistakes on train & eval)
+    maze_slip_prob: float = 0.15                  # maze-*: probability of slipping to a perpendicular direction (50/50)
+    maze_step_penalty: float = 0.0                # maze-*: reward -this per step (0 = sparse solve reward only)
+    maze_episode_length: int = 40                 # maze-*: steps per episode (training resets and eval/train_* episodes)
+    maze_eval_episode_length: int = 0             # maze-*: steps per evaluation (eval/test_*) episode; 0 = maze_episode_length
+    maze_optimal_horizon: bool = False            # maze-*: an unsolved episode terminates (reward 0) after the maze's optimal length
+    maze_max_mistakes: int = -1                   # maze-*: >= 0 terminates unsolved episodes after opt + 2 * this steps
 
     # algorithm
     num_timesteps: int = 50000000
@@ -478,6 +484,7 @@ def main(args: Args):
     action_size = env.action_size
     goal_size = env.goal_size
     obs_channels = getattr(env, 'obs_channels', 0)          # > 0 = plane-tokenized grid observation (Boxoban, Rush Hour)
+    has_cell_mask = getattr(env, 'has_cell_mask', False)    # True = last cell channel is valid_mask (0 = masked padding)
     action_head = args.action_head or getattr(env, 'action_head', 'readout')
     assert action_head in ('readout', 'action_tokens'), f"action_head must be 'readout' or 'action_tokens', got {action_head!r}"
     stochastic_halt = args.variable_budget and args.halt_criterion == 'sigmoid'
@@ -523,6 +530,7 @@ def main(args: Args):
             action_head=action_head,
             cell_pos_embed=args.cell_pos_embed,
             cell_rope=args.cell_rope,
+            has_cell_mask=has_cell_mask,
             tokenizer=args.tokenizer,
             tokenizer_conv_features=args.tokenizer_conv_features,
             thought_norm=args.cot_thought_norm,

@@ -18,7 +18,7 @@ class State:
 
 def make_env(args):
     """Build the environment class and config from an env id
-    (sokoban-<train>-<eval> | rushhour-<train>-<eval> | lightsout-<m>x<n> | minatar-<game> | slidingpuzzle-<N>x<N>[-<train>-<eval>])."""
+    (sokoban-<train>-<eval> | rushhour-<train>-<eval> | lightsout-<m>x<n> | minatar-<game> | slidingpuzzle-<N>x<N>[-<train>-<eval>] | maze-<N>x<N>[-<train>-<eval>])."""
     sok = re.fullmatch(r"sokoban-([a-z_]+)-([a-z_]+)", args.env_id)  # sokoban-<train_split>-<eval_split>
     if sok is not None:
         from envs.sokoban_env import SokobanEnv, default_config as sokoban_config
@@ -78,5 +78,25 @@ def make_env(args):
             config.episode_length = max(config.episode_length, bank_max_moves(config.grid_size, config.train_split) + 2 * config.max_mistakes)
             config.eval_episode_length = max(config.eval_episode_length, bank_max_moves(config.grid_size, config.eval_split) + 2 * config.max_mistakes)
         return SlidingPuzzleEnv, config
+    # maze-<N>x<N>[-<train_split>-<eval_split>] (stochastic procedural maze level banks; defaults to train-test)
+    mz = re.fullmatch(r"maze-(\d+)x(\d+)(?:-([a-z0-9_]+)-([a-z0-9_]+))?", args.env_id)
+    if mz is not None:
+        if mz.group(1) != mz.group(2):
+            raise ValueError(f"maze needs a square board, got {args.env_id}")
+        from envs.maze_env import MazeEnv, bank_max_opt, default_config as maze_config
+        config = maze_config()
+        config.grid_size = int(mz.group(1))
+        config.train_split, config.eval_split = mz.group(3) or 'train', mz.group(4) or 'test'
+        config.slip_prob = getattr(args, 'maze_slip_prob', 0.15)
+        config.step_penalty = getattr(args, 'maze_step_penalty', 0.0)
+        config.episode_length = getattr(args, 'maze_episode_length', 40)
+        config.optimal_horizon = getattr(args, 'maze_optimal_horizon', False)
+        config.max_mistakes = getattr(args, 'maze_max_mistakes', -1)
+        config.eval_episode_length = getattr(args, 'maze_eval_episode_length', 0) or config.episode_length
+        if config.max_mistakes >= 0:
+            config.episode_length = max(config.episode_length, bank_max_opt(config.grid_size, config.train_split) + 2 * config.max_mistakes)
+            config.eval_episode_length = max(config.eval_episode_length, bank_max_opt(config.grid_size, config.eval_split) + 2 * config.max_mistakes)
+        return MazeEnv, config
     raise ValueError(f"Environment {args.env_id} not supported (expected sokoban-<train>-<eval>, "
-                     f"rushhour-<train>-<eval>, lightsout-<m>x<n>, minatar-<game> or slidingpuzzle-<N>x<N>[-<train>-<eval>])")
+                     f"rushhour-<train>-<eval>, lightsout-<m>x<n>, minatar-<game>, slidingpuzzle-<N>x<N>[-<train>-<eval>], "
+                     f"or maze-<N>x<N>[-<train>-<eval>])")

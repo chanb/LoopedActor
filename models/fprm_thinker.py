@@ -102,6 +102,7 @@ class FPRMThinkerActorValue(nn.Module):
     # 'action_tokens': output_dim_1 learned action tokens after the readout token, logit a = Dense(1) on action token a's latent.
     action_head: str = 'readout'
     cell_pos_embed: bool = False   # tokenizer='cell': learned embedding per cell index added to cell tokens
+    has_cell_mask: bool = False    # tokenizer='cell', obs_channels>0: last channel is valid_mask (0 = masked padding)
     # Observation tokenization: 'cell' | 'flat' | 'conv' (see models/tokenizers.py).
     tokenizer: str = 'cell'
     tokenizer_conv_features: int = 64  # tokenizer='conv': conv output channels (= number of tokens)
@@ -133,6 +134,7 @@ class FPRMThinkerActorValue(nn.Module):
         self.latent_init = make_latent_init(self.config)
 
     def __call__(self, x, normalizer_params=None):
+        raw_x_flat = x.reshape(-1, x.shape[-1])
         if normalizer_params is not None:
             x = (x - normalizer_params.mean) / (normalizer_params.std)
 
@@ -140,8 +142,12 @@ class FPRMThinkerActorValue(nn.Module):
         x_flat = x.reshape(-1, input_shape[-1])
         B = x_flat.shape[0]
 
+        cell_mask = None
         if self.tokenizer == 'cell':
             cell_features = tokenize(x_flat, self.m, self.n, self.obs_channels)
+            if self.has_cell_mask:
+                assert self.obs_channels > 0, 'has_cell_mask requires obs_channels > 0'
+                cell_mask = tokenize(raw_x_flat, self.m, self.n, self.obs_channels)[..., -1] > 0.5  # [B, m*n]
             cell_tokens = self.cell_projection(cell_features)
             if self.cell_pos_embed:
                 cell_tokens = cell_tokens + self.cell_pos.astype(cell_tokens.dtype)
@@ -155,9 +161,12 @@ class FPRMThinkerActorValue(nn.Module):
             self.readout, (B, 1, self.config.d_model)
         )
         tokens = jnp.concatenate([readout_token, *action_tokens(self, B), cell_tokens], axis=1)
-        token_mask = jnp.ones(tokens.shape[:2], bool)
         per_token = self.action_head == 'action_tokens'
         prefix_len, tok = prefix_and_actor_tokens(self.action_head, self.output_dim_1)
+        if cell_mask is not None:
+            token_mask = jnp.concatenate([jnp.ones((B, prefix_len), bool), cell_mask], axis=1)
+        else:
+            token_mask = jnp.ones(tokens.shape[:2], bool)
 
         def heads(z):
             readout_latent = rms_norm(z[:, 0], eps=self.config.rms_norm_eps)

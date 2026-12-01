@@ -165,35 +165,44 @@ def rope_2d(x, grid_shape, num_cells, base=100.0):
     return jnp.concatenate([x1 * cos - x2 * sin, x1 * sin + x2 * cos], axis=-1).astype(x.dtype)
 
 
-def mem_core(params, z, x, mem_k, mem_v, mem_valid, grid_shape, num_cells, cfg: FPRMConfig, rope=False):
+def mem_core(params, z, x, mem_k, mem_v, mem_valid, grid_shape, num_cells, cfg: FPRMConfig, rope=False, cell_mask=None):
     """One FPRM core call over the current tokens [cells, SEP, thought] that also attend to the thought memory.
 
     z: [B, N, H] latents (cells, SEP: carried latent; thought: latent_init); x: [B, N, H] inputs (cell embeddings, SEP,
-    thought input). mem_k / mem_v: [L, B, S, nh, hd]; mem_valid: [S] bool (written slots). The grid convolution acts
-    on the cells' latent only; `rope`: 2-D RoPE (rope_2d) on the current tokens' q and k (the thought, at (0, 0), is not
-    rotated, so the memory keys are unchanged). Returns (h [B, N, H], per-layer [(k, v)] of the last (thought) token, each [B, nh, hd]).
+    thought input). mem_k / mem_v: [L, B, S, nh, hd]; mem_valid: [S] bool (written slots). `cell_mask`: optional [B, P]
+    bool mask (False = padded cells excluded from attention keys and zeroed in attention output). `rope`: 2-D RoPE
+    (rope_2d) on the current tokens' q and k (the thought, at (0, 0), is not rotated, so the memory keys are unchanged).
+    Returns (h [B, N, H], per-layer [(k, v)] of the last (thought) token, each [B, nh, hd]).
     """
     B, N, H = x.shape
     a1, b1, a2, b2 = _residual_scales(params, cfg)
     h, a1, b1 = _mixed_precision_input(a2 * z + b2 * x, a1, b1, cfg)
     scale = 1.0 / (math.sqrt(H // cfg.num_heads) * cfg.softmax_temp)
+    if cell_mask is not None:
+        token_valid = jnp.concatenate([cell_mask, jnp.ones((B, N - num_cells), bool)], axis=1)  # [B, N]
+        key_valid = jnp.concatenate([token_valid, jnp.broadcast_to(mem_valid[None, :], (B, mem_valid.shape[0]))], axis=1)
+        key_mask = key_valid[:, None, None, :]  # [B, 1, 1, N + S]
+    else:
+        token_valid = None
+        key_mask = jnp.concatenate([jnp.ones((N,), bool), mem_valid])[None, None, None, :]
     thought_kv = []
     for i in range(cfg.num_layers):
         p = params[f'block_{i}']
         q, k, v = _qkv(p['self_attn'], rms_norm(h, cfg.rms_norm_eps), cfg)  # [B, N, nh, hd]
         if rope:
             q, k = rope_2d(q, grid_shape, num_cells), rope_2d(k, grid_shape, num_cells)
-        # keys [current tokens, memory]: current tokens are always valid, memory slots according to mem_valid
+        # keys [current tokens, memory]: current tokens follow token_valid, memory slots follow mem_valid
         all_k = jnp.concatenate([k, mem_k[i]], axis=1)
         all_v = jnp.concatenate([v, mem_v[i]], axis=1)
-        key_valid = jnp.concatenate([jnp.ones((N,), bool), mem_valid])
         logits = jnp.einsum('bqhd,bkhd->bhqk', q, all_k) * scale
-        logits = jnp.where(key_valid[None, None, None, :], logits, -jnp.inf)
+        logits = jnp.where(key_mask, logits, -jnp.inf)
         probs = jax.nn.softmax(logits.astype(jnp.float32), axis=-1).astype(h.dtype)
         out = jnp.einsum('bhqk,bkhd->bqhd', probs, all_v)
         if cfg.xsa:  # the projection uses each current token's own value, not the memory's
             out = exclusive_self_attention(out, v)
         out = out.reshape(B, N, H) @ p['self_attn']['o_proj']['kernel'].astype(h.dtype)
+        if token_valid is not None:
+            out = jnp.where(token_valid[..., None], out, 0.0)
         h = a1 * h + b1 * out
         h = a1 * h + b1 * _mlp(p['mlp'], rms_norm(h, cfg.rms_norm_eps), cfg)
         thought_kv.append((k[:, -1], v[:, -1]))
@@ -277,6 +286,7 @@ class FPRMMemHaltActorValue(nn.Module):
     action_head: str = 'readout'   # 'readout' | 'action_tokens'
     cell_pos_embed: bool = False   # tokenizer='cell': add a learned embedding per cell index to the cell tokens (actor only)
     cell_rope: bool = False        # 2-D RoPE on the cells' attention queries / keys by (row, col) (actor only; see rope_2d)
+    has_cell_mask: bool = False    # tokenizer='cell', obs_channels>0: last channel is valid_mask (0 = masked padding)
     remat: bool = True             # rematerialize each pass in the backward pass
     thought_norm: bool = False     # rms_norm each thought output before adding the modal embedding
     tokenizer: str = 'cell'        # see FPRMThinkerActorValue
@@ -321,11 +331,13 @@ class FPRMMemHaltActorValue(nn.Module):
             halt_criterion='latent_residual', halt_residual_thresh=-1.0, output_dim_1=1,  # its logits are unused
             output_dim_2=self.output_dim_2, obs_channels=self.obs_channels, action_head='readout',
             cell_pos_embed=self.cell_pos_embed or (self.cell_rope and self.tokenizer == 'cell'),
+            has_cell_mask=self.has_cell_mask,
             tokenizer=self.tokenizer, tokenizer_conv_features=self.tokenizer_conv_features,
         )
 
     def __call__(self, x, normalizer_params=None, halt_key=None, halt_steps=None):
         _, value = self.critic(x, normalizer_params)
+        raw_x_flat = x.reshape(-1, x.shape[-1])
         if normalizer_params is not None:
             x = (x - normalizer_params.mean) / (normalizer_params.std)
 
@@ -338,8 +350,12 @@ class FPRMMemHaltActorValue(nn.Module):
         S = max(T - 1, 1)
         sigmoid_head = self.halting and self.halt_criterion == 'sigmoid'
 
+        cell_mask = None
         if self.tokenizer == 'cell':
             cells = self.cell_projection(tokenize(x_flat, self.m, self.n, self.obs_channels))
+            if self.has_cell_mask:
+                assert self.obs_channels > 0, 'has_cell_mask requires obs_channels > 0'
+                cell_mask = tokenize(raw_x_flat, self.m, self.n, self.obs_channels)[..., -1] > 0.5  # [B, P]
             if self.cell_pos_embed:
                 cells = cells + self.cell_pos.astype(cells.dtype)
         else:
@@ -396,7 +412,7 @@ class FPRMMemHaltActorValue(nn.Module):
             z_in = jnp.concatenate([z, z0_thought], axis=1)
             x_in = jnp.concatenate([cells, sep_in, act_in, thought[:, None]], axis=1)
             h, thought_kv = mem_core(core_p, z_in, x_in, mem_k, mem_v, jnp.arange(S) < i, grid_shape, P, cfg,
-                                     rope=self.cell_rope)
+                                     rope=self.cell_rope, cell_mask=cell_mask)
             write = jnp.arange(S) == i
             mem_k = jnp.where(write[None, None, :, None, None], jnp.stack([k for k, _ in thought_kv])[:, :, None], mem_k)
             mem_v = jnp.where(write[None, None, :, None, None], jnp.stack([v for _, v in thought_kv])[:, :, None], mem_v)
@@ -406,7 +422,8 @@ class FPRMMemHaltActorValue(nn.Module):
             finite = (jnp.all(jnp.isfinite(logits), axis=-1)
                       & jnp.all(jnp.isfinite(out), axis=-1) & jnp.all(jnp.isfinite(z_cells), axis=(-2, -1)))
             z_cells = jnp.where(finite[:, None, None], z_cells, z)
-            latent_res, _, _ = compute_residuals(z[:, :P], z_cells[:, :P], jnp.ones((B, P), bool), cfg.eps)
+            res_mask = cell_mask if cell_mask is not None else jnp.ones((B, P), bool)
+            latent_res, _, _ = compute_residuals(z[:, :P], z_cells[:, :P], res_mask, cfg.eps)
             out = jnp.where(finite[:, None], out, token)
             logits = jnp.where(finite[:, None], logits, logits_prev)
 
