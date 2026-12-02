@@ -144,7 +144,7 @@ class Args:
     act_iters: str = '8:u'                # fprm_mem: '<C>:<V>', C = the think cap (max core calls per decision), V = 'u' (uniform:
                                           # always act with pass C) | 'v' (variable: halt by halt_criterion, at most C passes)
     value_iters: int = 8                  # fprm_mem: core calls of the critic (a separate FPRM, fixed budget)
-    min_think_iters: int = 2              # act_iters=C:v: earliest pass that may halt
+    min_think_iters: int = 1              # act_iters=C:v: earliest pass that may halt
     halt_criterion: str = 'sigmoid'       # act_iters=C:v: 'kl' (halt at n once KL(pi_(n+1) || pi_n) < halt_threshold) | 'l2' (once
                                           # ||rms_norm(h_(n+1)) - rms_norm(h_n)|| < halt_threshold, h the readout latent) | 'sigmoid'
                                           # (learned stochastic yes/no halt h_n = sigmoid(w . rms_norm(h_n) + b); the halting objectives below)
@@ -159,16 +159,14 @@ class Args:
     mix_weight_stop_grad: bool = False    # policy_param='mix' (sigmoid halting: act with sum_(n<=c) w_n pi_n): no gradient into the halting head through w_n
     readout_token: str = 'thought'        # fprm_mem: readouts from the newest thought | 'sep' (the carried SEP token after the cells, present either way)
     halt_entropy_cost: float = 0.0        # 'sigmoid': entropy bonus on p(c|s) (the action entropy keeps entropy_cost)
-    halt_objective: str = 'pg'            # 'sigmoid' halting: 'pg' = log p(c|s) inside PPO's ratio; 'next' = the softmax over k
-                                          # at the sampled c against the passes it leads to, J_(c+k) - J_c (see the loss);
-                                          # 'sac' = discrete soft actor-critic over the passes on the same J_n (halt_soft_tau);
-                                          # 'score' = REINFORCE on log p(c|s) with weight pi_c(a|s) G - discount_compute pi_(c+1)(a|s) G
+    halt_objective: str = 'pg'            # 'sigmoid' halting: 'pg' = log p(c|s) inside PPO's ratio;
+                                          # 'sac' = discrete soft actor-critic over the passes on J_n (halt_soft_tau)
     halt_soft_tau: float = 0.01           # halt_objective='sac': entropy temperature of the halting decisions only
     halt_soft_backup: str = 'sampled'     # halt_objective='sac': 'sampled' (the rollout's passes n <= c) | 'full' (every
                                           # pass to T: soft policy iteration)
     halt_clip: str = 'joint'              # halt_objective='pg': PPO clip of one ratio over log p(path) + log pi_c(a|s) ('joint'),
                                           # or of pi_c(a|s) apart from p(path) as a whole ('path') or from each decision ('each')
-    halt_rho_max: float = 2.0             # halt_objective='next': clip of the ratio pi_n(a|s) / mu(a|s) on G - V in J_n
+    halt_rho_max: float = 2.0             # halt_objective='sac': clip of the ratio pi_n(a|s) / mu(a|s) on G - V in J_n
     halt_prior_coef: float = 0.0          # 'sigmoid' halting: weight of KL(p_n || q) at every decision pass, decayed linearly
                                           # to 0 over training; q favours continuing (0 = off)
     halt_prior_halt: float = 0.1          # q(halt); q(continue) = 1 - q(halt)
@@ -209,7 +207,7 @@ class Transition(NamedTuple):
 def halt_signal_diag(x, gain, mask, head_logit, prefix, n_bins=5, newton_iters=20):
     """Can log S predict gain_n = J_(n+1) - J_n (continue better: gain > 0)? x = log S_(n+1), gain, head_logit (the
     head's halt-minus-continue logit), mask: [T, B]. Fits logit = beta - alpha x by |gain|-weighted logistic regression
-    of 1[gain < 0] (the cost-sensitive form of 'next''s per-decision objective) and scores heads by
+    of 1[gain < 0] (cost-sensitive per-decision classification) and scores heads by
     E[p_halt (-gain)] (higher is better; 'const' = the best signal-blind constant p)."""
     x, gain, head_logit = (v.reshape(-1) for v in (x, gain, head_logit))
     m = mask.reshape(-1).astype(jnp.float32)
@@ -243,17 +241,6 @@ def halt_signal_diag(x, gain, mask, head_logit, prefix, n_bins=5, newton_iters=2
         out.update({f'bin{k}_x': jnp.sum(mk * x) / nk, f'bin{k}_gain': jnp.sum(mk * gain) / nk,
                     f'bin{k}_halt_better': jnp.sum(mk * y) / nk})
     return {f'halt_diag/{prefix}_{k}': jax.lax.stop_gradient(v) for k, v in out.items()}
-
-
-def score_halt_loss(lp_a, log_p_c, G, c, d):
-    """halt_objective='score': REINFORCE on log p(c|s) = sum_(n<c) log(1 - h_n) + log h_c [B], with the fixed weight
-    w = pi_c(a|s) G - d pi_(c+1)(a|s) G (halting at c against one more pass), lp_a = log pi_n(a|s) by pass [T, B].
-    Mean over the batch; c at the cap (no pass c + 1) adds 0."""
-    T = lp_a.shape[0]
-    at = lambda x, n: jnp.take_along_axis(x, jnp.minimum(n, T)[None] - 1, axis=0)[0]
-    pi = jnp.exp(lp_a)
-    w = jax.lax.stop_gradient(at(pi, c) * G - d * at(pi, c + 1) * G)
-    return -jnp.mean(jnp.where(c < T, w * log_p_c, 0.0))
 
 
 def value_loss(values, targets, mask=None):
@@ -488,6 +475,7 @@ def main(args: Args):
     action_head = args.action_head or getattr(env, 'action_head', 'readout')
     assert action_head in ('readout', 'action_tokens'), f"action_head must be 'readout' or 'action_tokens', got {action_head!r}"
     stochastic_halt = args.variable_budget and args.halt_criterion == 'sigmoid'
+    assert args.halt_objective in ('pg', 'sac'), f"halt_objective must be 'pg' or 'sac', got {args.halt_objective!r}"
     assert args.halt_objective != 'sac' or args.halt_soft_backup in ('sampled', 'full'), \
         "halt_objective='sac' needs halt_soft_backup sampled / full"
     assert args.policy_param != 'mix' or (stochastic_halt and args.halt_objective == 'pg'), \
@@ -636,11 +624,11 @@ def main(args: Args):
     def compute_ppo_loss(params, normalizer_params, data, rng, progress):
         data, value_targets, advantages = data
 
-        next_halt = stochastic_halt and args.halt_objective in ('next', 'sac', 'score')
-        # The rollout's log mu(c, a | s), or log mu(a | s) alone when the halting head has its own objective.
-        behaviour_action_log_probs = data.extras['policy_extras']['action_log_prob' if next_halt else 'log_prob']
+        sac_halt = stochastic_halt and args.halt_objective == 'sac'
+        # The rollout's log mu(c, a | s), or log mu(a | s) alone when the halting head uses SAC.
+        behaviour_action_log_probs = data.extras['policy_extras']['action_log_prob' if sac_halt else 'log_prob']
 
-        halt_clip = args.halt_clip if stochastic_halt and not next_halt else 'joint'
+        halt_clip = args.halt_clip if stochastic_halt and not sac_halt else 'joint'
 
         def surrogate(log_rho):  # PPO's clipped surrogate of one ratio
             rho = jnp.exp(log_rho)
@@ -713,13 +701,10 @@ def main(args: Args):
         else:
             halt_log_prob, halt_entropy = 0.0, 0.0
         halt_loss = 0.0
-        if next_halt:
-            # The halting head's softmax over k at the rollout's think time c, scored by where each k leads: J_n =
-            # discount_compute^(n - c) * (V + min(pi_n(a|s) / mu(a|s), rho_max) * (G - V)) estimates the return of acting
-            # with pass n (mu the behaviour policy, G the return target, which carries discount_compute^(c - 1), V the
-            # rollout's value; E_mu[rho_n] = 1, so V only removes the sign of G from the ratio's ranking), each k is scored
-            # as a halt at c + k (the cap: T), and the head maximizes sum_k p_c(k) (J_(c+k) - J_c). A think time at the cap
-            # (c = T) has no halt decision. PPO's ratio then covers pi_c(a|s) alone.
+        if sac_halt:
+            # Counterfactual per-pass return estimate: J_n = discount_compute^(n - c) * (V + min(pi_n(a|s) / mu(a|s),
+            # rho_max) * (G - V)), where mu is the behaviour policy, G is the return target (carrying
+            # discount_compute^(c - 1)), and V is the rollout's value. PPO's ratio covers pi_c(a|s) alone.
             lp_a = jnp.take_along_axis(inter['intermediates']['policy_log_probs_t'][0], data.action[None, :, None].astype(jnp.int32), axis=-1)[..., 0]
             rho = jnp.minimum(jnp.exp(lp_a - data.extras['policy_extras']['action_log_prob']), args.halt_rho_max)  # [T, B]
             T_max = rho.shape[0]
@@ -734,54 +719,30 @@ def main(args: Args):
             diag_args = (inter['intermediates']['halt_log_sig_t'][0], jnp.concatenate([J[1:] - J[:-1], jnp.zeros_like(J[:1])]))
             for name, mask in (('all', dec_rows), ('path', dec_rows & (r < c))):
                 halt_metrics.update(halt_signal_diag(*diag_args, jnp.broadcast_to(mask, J.shape), lp_t[..., 0] - lp_t[..., 1], name))
-            if args.halt_objective == 'next':
-                lp_c = jnp.take_along_axis(inter['intermediates']['halt_step_log_probs'][0], (c - 1)[None, :, None], axis=0)[0]  # [B, 2]
-                gain = jnp.take_along_axis(J, jnp.minimum(c[None] + jnp.arange(lp_c.shape[-1])[:, None], T_max) - 1, axis=0).T  # [B, 2]
-                gain = gain - gain[:, :1]  # J_(c+k) - J_c
-                valid = c < T_max
-                n_valid = jnp.maximum(jnp.sum(valid), 1)
-                halt_loss = -jnp.sum(jnp.where(valid, jnp.sum(jnp.exp(lp_c) * gain, axis=-1), 0.0)) / n_valid
-                best_k = jnp.argmax(gain, axis=-1)
-                halt_metrics.update({'halt_best_k': jnp.sum(jnp.where(valid, best_k, 0)) / n_valid,
-                                     'halt_continue_better_frac': jnp.sum(valid & (best_k > 0)) / n_valid})
-            elif args.halt_objective == 'score':  # G = value_targets; the gradient reaches every decision up to c
-                halt_loss = score_halt_loss(lp_a, halt_log_prob, value_targets, c, args.discount_compute)
-                # Diagnostic: score's weight w and its push on a scalar beta, d/dbeta sum_(n<=c) log p = (1 - h_c) - sum_(n<c) h_n
-                pi_a = jnp.exp(lp_a)
-                at = lambda v, k: jnp.take_along_axis(v, jnp.minimum(k, T_max)[None] - 1, axis=0)[0]
-                w = at(pi_a, c) * value_targets - args.discount_compute * at(pi_a, c + 1) * value_targets
-                h = jnp.exp(lp_t[..., 0])
-                dbeta = jnp.sum(jnp.where(dec_rows & (r < c - 1), -h, 0.0), 0) + jnp.where(c < T_max, 1 - at(h, c), 0.0)
-                valid = c < T_max
-                nv = jnp.maximum(jnp.sum(valid), 1)
-                halt_metrics.update({'halt_diag/score_w_mean': jnp.sum(jnp.where(valid, w, 0.0)) / nv,
-                                     'halt_diag/score_w_pos_frac': jnp.sum(valid & (w > 0)) / nv,
-                                     'halt_diag/score_beta_push': jnp.sum(jnp.where(valid, w * dbeta, 0.0)) / c.shape[0]})
-            else:  # 'sac'
-                # Discrete SAC on the thinking MDP: halting at pass n pays d^(n-1) Jl_n with Jl_n = d^(1-c) (V + rho_n (G - V))
-                # (= J_n d^(1-n)), and each decision pass n earns d^(n-1) tau H(p_n), d = discount_compute. In pass-n units:
-                # Q_n(halt) = Jl_n, Q_n(continue) = d W_(n+1), W_n = sum_k p_n(k) (Q_n(k) - tau log p_n(k)), W_T = Jl_T; the
-                # head minimizes d^(n-1) sum_k p_n(k) (tau log p_n(k) - Q_n(k)) per state, Q held fixed. halt_soft_backup:
-                # 'full' backs up every pass to T and trains every decision pass (soft policy iteration); 'sampled' uses only
-                # the rollout's passes n <= c, with W_(c+1) ~ Jl_(c+1) (halt at the lookahead pass).
-                d, tau, sampled = args.discount_compute, args.halt_soft_tau, args.halt_soft_backup == 'sampled'
-                n = jnp.arange(1, T_max + 1)[:, None]
-                Jl = J * d ** (1.0 - n)  # [T, B]
-                lp = inter['intermediates']['halt_step_log_probs'][0]  # [T, B, 2], row n - 1: the decision at pass n
+            # Discrete SAC on the thinking MDP: halting at pass n pays d^(n-1) Jl_n with Jl_n = d^(1-c) (V + rho_n (G - V))
+            # (= J_n d^(1-n)), and each decision pass n earns d^(n-1) tau H(p_n), d = discount_compute. In pass-n units:
+            # Q_n(halt) = Jl_n, Q_n(continue) = d W_(n+1), W_n = sum_k p_n(k) (Q_n(k) - tau log p_n(k)), W_T = Jl_T; the
+            # head minimizes d^(n-1) sum_k p_n(k) (tau log p_n(k) - Q_n(k)) per state, Q held fixed. halt_soft_backup:
+            # 'full' backs up every pass to T and trains every decision pass (soft policy iteration); 'sampled' uses only
+            # the rollout's passes n <= c, with W_(c+1) ~ Jl_(c+1) (halt at the lookahead pass).
+            d, tau, sampled = args.discount_compute, args.halt_soft_tau, args.halt_soft_backup == 'sampled'
+            n = jnp.arange(1, T_max + 1)[:, None]
+            Jl = J * d ** (1.0 - n)  # [T, B]
+            lp = inter['intermediates']['halt_step_log_probs'][0]  # [T, B, 2], row n - 1: the decision at pass n
 
-                def backup(W_next, x):  # W_next: W_(n+1) [B]
-                    n_, lp_n, Jl_n, Jl_next = x
-                    Q_n = jnp.stack([Jl_n, d * jnp.where(sampled & (n_ == c), Jl_next, W_next)], axis=-1)  # [B, 2]
-                    W_n = jnp.where(n_ == T_max, Jl_n, jnp.sum(jnp.exp(lp_n) * (Q_n - tau * lp_n), axis=-1))
-                    return W_n, Q_n
+            def backup(W_next, x):  # W_next: W_(n+1) [B]
+                n_, lp_n, Jl_n, Jl_next = x
+                Q_n = jnp.stack([Jl_n, d * jnp.where(sampled & (n_ == c), Jl_next, W_next)], axis=-1)  # [B, 2]
+                W_n = jnp.where(n_ == T_max, Jl_n, jnp.sum(jnp.exp(lp_n) * (Q_n - tau * lp_n), axis=-1))
+                return W_n, Q_n
 
-                _, Q = jax.lax.scan(backup, Jl[-1], (n, jax.lax.stop_gradient(lp), Jl, jnp.concatenate([Jl[1:], Jl[-1:]])),
-                                    reverse=True)  # [T, B, 2]
-                valid = (n >= args.min_think_iters) & (n < T_max) & ((n <= c) | (not sampled))  # [T, B]: trained decisions
-                per_pass = d ** (n - 1.0) * jnp.sum(jnp.exp(lp) * (tau * lp - Q), axis=-1)
-                halt_loss = jnp.sum(jnp.where(valid, per_pass, 0.0)) / c.shape[0]
-                halt_metrics['halt_soft_continue_gain'] = (jnp.sum(jnp.where(valid, Q[..., 1] - Q[..., 0], 0.0))
-                                                           / jnp.maximum(jnp.sum(valid), 1))
+            _, Q = jax.lax.scan(backup, Jl[-1], (n, jax.lax.stop_gradient(lp), Jl, jnp.concatenate([Jl[1:], Jl[-1:]])),
+                                reverse=True)  # [T, B, 2]
+            valid = (n >= args.min_think_iters) & (n < T_max) & ((n <= c) | (not sampled))  # [T, B]: trained decisions
+            per_pass = d ** (n - 1.0) * jnp.sum(jnp.exp(lp) * (tau * lp - Q), axis=-1)
+            halt_loss = jnp.sum(jnp.where(valid, per_pass, 0.0)) / c.shape[0]
+            halt_metrics['halt_soft_continue_gain'] = (jnp.sum(jnp.where(valid, Q[..., 1] - Q[..., 0], 0.0))
+                                                       / jnp.maximum(jnp.sum(valid), 1))
             halt_metrics['halt_loss'] = halt_loss
             halt_log_prob = 0.0
         if stochastic_halt and args.halt_prior_coef > 0:

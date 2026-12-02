@@ -147,10 +147,9 @@ if [[ "$ARM" == mem_halt && "$HALT_CRITERION" == sigmoid ]]; then
           path|each) ARM_FLAGS+=(--halt_clip="$HALT_CLIP"); RUN+="_hclip${HALT_CLIP}" ;;
           *) echo "HALT_CLIP must be joint, path or each, got $HALT_CLIP"; exit 1 ;;
         esac ;;
-    next) ARM_FLAGS+=(--halt_objective=next); RUN+="_hobjnext"
+    sac) ARM_FLAGS+=(--halt_objective=sac); RUN+="_hobjsac"
       [[ "${HALT_RHO_MAX:-2}" != 2 ]] && { ARM_FLAGS+=(--halt_rho_max="$HALT_RHO_MAX"); RUN+="_rho${HALT_RHO_MAX}"; } ;;
-    score) ARM_FLAGS+=(--halt_objective=score); RUN+="_hobjscore" ;;
-    *) echo "HALT_OBJECTIVE must be pg, next or score, got $HALT_OBJECTIVE"; exit 1 ;;
+    *) echo "HALT_OBJECTIVE must be pg or sac, got $HALT_OBJECTIVE"; exit 1 ;;
   esac
   if awk -v b="${HALT_PRIOR_COEF:-0}" 'BEGIN { exit !(b > 0) }'; then
     ARM_FLAGS+=(--halt_prior_coef="$HALT_PRIOR_COEF"); RUN+="_hprior${HALT_PRIOR_COEF}"
