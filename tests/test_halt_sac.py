@@ -1,0 +1,94 @@
+"""Unit tests for discrete-SAC thinking critic (ppo.sac_halt_losses + FPRMMemHaltActorValue.halt_q_head)."""
+
+import os
+import sys
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from models.fprm import FPRMConfig  # noqa: E402
+from models.fprm_mem_halt import FPRMMemHaltActorValue  # noqa: E402
+from ppo import sac_halt_losses  # noqa: E402
+
+
+def test_sac_halt_losses_by_hand_and_zero_lookahead():
+    # T = 5, B = 2: example 0 halts at c = 3, example 1 halts at c = 5 (cap).
+    T, B = 5, 2
+    d, tau, min_iters = 0.99, 0.002, 1
+    q_t = jnp.array([
+        [[0.20, 0.50], [0.10, 0.40]],  # n=1
+        [[0.35, 0.60], [0.25, 0.55]],  # n=2
+        [[0.70, 0.45], [0.40, 0.65]],  # n=3
+        [[9.99, 9.99], [0.60, 0.80]],  # n=4 (unused for b=0!)
+        [[8.88, 8.88], [0.90, 0.10]],  # n=5 (unused for b=0; cap for b=1)
+    ], dtype=jnp.float32)
+    logits = jnp.array([
+        [[0.1, 0.0], [-0.2, 0.0]],
+        [[-0.3, 0.0], [0.4, 0.0]],
+        [[0.5, 0.0], [-0.1, 0.0]],
+        [[3.0, 0.0], [0.2, 0.0]],
+        [[-4.0, 0.0], [0.0, 0.0]],
+    ], dtype=jnp.float32)
+    lp_t = jax.nn.log_softmax(logits, axis=-1)
+    G = jnp.array([0.8, 0.95], dtype=jnp.float32)
+    c = jnp.array([3, 5], dtype=jnp.int32)
+
+    pi_loss, q_loss, m = sac_halt_losses(q_t, lp_t, G, c, d, tau, min_iters)
+
+    # 1. Exact zero-lookahead check: corrupt passes > c (rows 3, 4 for b=0) -> bit-identical losses & grads!
+    q_corrupt = q_t.at[3:, 0, :].set(-123.45)
+    lp_corrupt = lp_t.at[3:, 0, :].set(jax.nn.log_softmax(jnp.array([-50.0, 50.0])))
+    pi_loss2, q_loss2, _ = sac_halt_losses(q_corrupt, lp_corrupt, G, c, d, tau, min_iters)
+    np.testing.assert_allclose(float(pi_loss), float(pi_loss2), atol=1e-6, rtol=0.0)
+    np.testing.assert_allclose(float(q_loss), float(q_loss2), atol=1e-6, rtol=0.0)
+
+    g_q = jax.grad(lambda q: sac_halt_losses(q, lp_t, G, c, d, tau, min_iters)[1])(q_t)
+    g_lp = jax.grad(lambda lp: sac_halt_losses(q_t, lp, G, c, d, tau, min_iters)[0])(lp_t)
+    # Gradients for passes > c (b=0, rows 3 and 4) must be identically zero.
+    assert np.all(np.asarray(g_q[3:, 0, :]) == 0.0)
+    assert np.all(np.asarray(g_lp[3:, 0, :]) == 0.0)
+    # Cap row (n=T, row 4) has no continue decision and no policy update for b=1.
+    assert np.all(np.asarray(g_lp[4, 1, :]) == 0.0)
+    assert float(g_q[4, 1, 1]) == 0.0  # Q_continue at cap is never trained
+    assert float(g_q[4, 1, 0]) != 0.0  # Q_halt at cap IS trained against G_undisc
+
+    # 2. Hand-check Q_halt loss: 0.5 * mean((q_halt_c - G * d^(1-c))^2)
+    g_undisc_0 = 0.8 * d ** (1 - 3)
+    g_undisc_1 = 0.95 * d ** (1 - 5)
+    expected_q_halt = 0.5 * ((0.70 - g_undisc_0) ** 2 + (0.90 - g_undisc_1) ** 2) / 2.0
+    np.testing.assert_allclose(float(m['halt_q_halt_loss']), expected_q_halt, atol=1e-6)
+
+
+def test_fprm_mem_halt_q_head_trunk_isolated():
+    net = FPRMMemHaltActorValue(
+        m=3, n=3,
+        config=FPRMConfig(d_model=16, num_heads=2, num_layers=1, mlp_round_to=16),
+        max_think_iters=4, min_think_iters=1, halting=True, halt_criterion='sigmoid',
+        halt_q_head=True, value_iters=1, output_dim_1=4, obs_channels=4,
+        action_head='readout', cell_pos_embed=True, has_cell_mask=True,
+    )
+    x = jnp.ones((2, 3 * 3 * 4), dtype=jnp.float32)
+    params = net.init(jax.random.PRNGKey(0), x=x)
+    assert 'halt_q_linear' in params['params']
+
+    def loss_fn(p):
+        (_, _), inter = net.apply(
+            p, x, None, mutable=['intermediates'], halt_steps=jnp.array([2, 4], jnp.int32),
+        )
+        pi_l, q_l, _ = sac_halt_losses(
+            inter['intermediates']['halt_q_t'][0],
+            inter['intermediates']['halt_step_log_probs'][0],
+            jnp.array([1.0, 0.5], jnp.float32),
+            jnp.array([2, 4], jnp.int32),
+            0.995, 1e-3, 1,
+        )
+        return pi_l + q_l
+
+    grads = jax.grad(loss_fn)(params)
+    # halt_q_linear and halt_linear receive finite non-zero gradients; trunk core receives zero gradient (halt_head_grad=False).
+    assert np.all(np.isfinite(np.asarray(grads['params']['halt_q_linear']['kernel'])))
+    assert np.linalg.norm(np.asarray(grads['params']['halt_q_linear']['bias'])) > 0.0
+    core_grad_norm = sum(float(jnp.linalg.norm(v)) for v in jax.tree_util.tree_leaves(grads['params']['core']))
+    assert core_grad_norm == 0.0

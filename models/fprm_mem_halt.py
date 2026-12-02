@@ -269,6 +269,7 @@ class FPRMMemHaltActorValue(nn.Module):
     min_think_iters: int = 2
     halting: bool = True           # act_iters=C:v (variable budget); False = C:u (always act with pass T)
     halt_criterion: str = 'sigmoid'  # halting=True: 'kl' | 'l2' (deterministic, lookahead) | 'sigmoid' (learned, stochastic)
+    halt_q_head: bool = False      # 'sigmoid' + halt_objective='sac': add 2-output Q(h_n, halt/continue) thinking critic head
     halt_threshold: float = 1e-3   # 'kl' / 'l2': halt at pass n once d(n, n+1) < this
     halt_head_grad: bool = False   # 'sigmoid': let the halting loss backpropagate into the trunk through the head's h_n input
     halt_sg_survival: bool = False  # 'sigmoid': halt_log_prob's gradient skips the continue terms log(1 - h_c'), c' < c
@@ -303,6 +304,8 @@ class FPRMMemHaltActorValue(nn.Module):
         assert self.readout_token in ('thought', 'sep'), self.readout_token
         if self.halting and self.halt_criterion == 'sigmoid':
             self.halt_linear = nn.Dense(1, kernel_init=nn.initializers.zeros, bias_init=nn.initializers.zeros)
+            if self.halt_q_head:
+                self.halt_q_linear = nn.Dense(2, kernel_init=nn.initializers.zeros, bias_init=nn.initializers.zeros)
         check_tokenizer(self.tokenizer, self.action_head, self.obs_channels)
         H = self.config.d_model
         self.cell_projection = nn.Dense(H)
@@ -370,6 +373,8 @@ class FPRMMemHaltActorValue(nn.Module):
             self.actor_head(jnp.zeros((1, H)))
             if sigmoid_head:
                 self.halt_linear(jnp.zeros((1, H)))
+                if self.halt_q_head:
+                    self.halt_q_linear(jnp.zeros((1, H)))
         params = self.variables['params']
         core_p, actor_p = params['core'], params['actor_head']
 
@@ -493,6 +498,10 @@ class FPRMMemHaltActorValue(nn.Module):
         self.sow('intermediates', 'value', value)
         self.sow('intermediates', 'latent_residual_t', latent_res_t)
         self.sow('intermediates', 'readout_latent_t', readout_latent_t)  # [T, B, H]: the latent pi_n is decoded from
+        if sigmoid_head and self.halt_q_head:
+            q_p = self.variables['params']['halt_q_linear']
+            q_in = jax.lax.stop_gradient(rms_norm(readout_latent_t, eps=cfg.rms_norm_eps)).astype(jnp.float32)
+            self.sow('intermediates', 'halt_q_t', q_in @ q_p['kernel'] + q_p['bias'])  # [T, B, 2]: (Q_halt, Q_continue)
 
         reason = jnp.where(c >= T, STOP_ITERATION_CAP, STOP_CONVERGED)
         reason = jnp.where(nonfinite, STOP_NONFINITE, reason)
