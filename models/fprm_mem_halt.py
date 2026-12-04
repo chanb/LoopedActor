@@ -268,9 +268,11 @@ class FPRMMemHaltActorValue(nn.Module):
     max_think_iters: int = 8       # C of act_iters=C:u|v: the think cap T
     min_think_iters: int = 2
     halting: bool = True           # act_iters=C:v (variable budget); False = C:u (always act with pass T)
-    halt_criterion: str = 'sigmoid'  # halting=True: 'kl' | 'l2' (deterministic, lookahead) | 'sigmoid' (learned, stochastic)
-    halt_q_head: bool = False      # 'sigmoid' + halt_objective='sac': add 2-output Q(h_n, halt/continue) thinking critic head
-    halt_threshold: float = 1e-3   # 'kl' / 'l2': halt at pass n once d(n, n+1) < this
+    halt_criterion: str = 'sigmoid'  # halting=True: 'kl' | 'l2' (deterministic, lookahead) | 'sigmoid' (learned) | 'kl_sigmoid' | 'l2_sigmoid' (bounded latent threshold on lookahead log S_(n+1))
+    halt_q_head: bool = False      # learned halting + halt_objective='sac': add 2-output Q(h_n, halt/continue) thinking critic head
+    halt_threshold: float = 1e-3   # 'kl' / 'l2': the threshold (or initial base threshold for 'kl_sigmoid' / 'l2_sigmoid')
+    halt_thresh_alpha: float = 2.0    # 'kl_sigmoid' / 'l2_sigmoid': fixed sharpness alpha > 0 on (log theta(h_n) - log S_(n+1))
+    halt_thresh_mod_max: float = 3.0  # 'kl_sigmoid' / 'l2_sigmoid': max latent modulation +/-Delta in nats around base log-threshold
     halt_head_grad: bool = False   # 'sigmoid': let the halting loss backpropagate into the trunk through the head's h_n input
     halt_sg_survival: bool = False  # 'sigmoid': halt_log_prob's gradient skips the continue terms log(1 - h_c'), c' < c
     halt_kl_reverse: bool = False  # KL_i = KL(pi_{i-1} || pi_i) (see the module docstring)
@@ -297,12 +299,13 @@ class FPRMMemHaltActorValue(nn.Module):
         assert self.action_head in ('readout', 'action_tokens'), self.action_head
 
         assert self.max_think_iters >= 1 and self.value_iters >= 1, (self.max_think_iters, self.value_iters)
-        assert self.halt_criterion in ('kl', 'l2', 'sigmoid'), self.halt_criterion
+        assert self.halt_criterion in ('kl', 'l2', 'sigmoid', 'kl_sigmoid', 'l2_sigmoid'), self.halt_criterion
         assert self.policy_param in ('last', 'sum', 'mix'), self.policy_param
-        assert self.policy_param != 'mix' or (self.halting and self.halt_criterion == 'sigmoid'), \
-            "policy_param='mix' needs the sigmoid halting head (act_iters=C:v, halt_criterion='sigmoid')"
+        is_learned_halt = self.halting and self.halt_criterion in ('sigmoid', 'kl_sigmoid', 'l2_sigmoid')
+        assert self.policy_param != 'mix' or is_learned_halt, \
+            "policy_param='mix' needs a learned stochastic halting head (sigmoid / kl_sigmoid / l2_sigmoid)"
         assert self.readout_token in ('thought', 'sep'), self.readout_token
-        if self.halting and self.halt_criterion == 'sigmoid':
+        if is_learned_halt:
             self.halt_linear = nn.Dense(1, kernel_init=nn.initializers.zeros, bias_init=nn.initializers.zeros)
             if self.halt_q_head:
                 self.halt_q_linear = nn.Dense(2, kernel_init=nn.initializers.zeros, bias_init=nn.initializers.zeros)
@@ -338,7 +341,7 @@ class FPRMMemHaltActorValue(nn.Module):
             tokenizer=self.tokenizer, tokenizer_conv_features=self.tokenizer_conv_features,
         )
 
-    def __call__(self, x, normalizer_params=None, halt_key=None, halt_steps=None):
+    def __call__(self, x, normalizer_params=None, halt_key=None, halt_steps=None, halt_threshold=None):
         _, value = self.critic(x, normalizer_params)
         raw_x_flat = x.reshape(-1, x.shape[-1])
         if normalizer_params is not None:
@@ -351,7 +354,8 @@ class FPRMMemHaltActorValue(nn.Module):
         H = cfg.d_model
         T = self.max_think_iters
         S = max(T - 1, 1)
-        sigmoid_head = self.halting and self.halt_criterion == 'sigmoid'
+        sigmoid_head = self.halting and self.halt_criterion in ('sigmoid', 'kl_sigmoid', 'l2_sigmoid')
+        latent_thresh_head = self.halting and self.halt_criterion in ('kl_sigmoid', 'l2_sigmoid')
 
         cell_mask = None
         if self.tokenizer == 'cell':
@@ -435,7 +439,7 @@ class FPRMMemHaltActorValue(nn.Module):
             h_prev, h_new = (z[:, P], z_cells[:, P]) if sep else (token, out)  # readout latents (passes n-1, n)
             dh = rms_norm(h_new, eps=cfg.rms_norm_eps) - rms_norm(h_prev, eps=cfg.rms_norm_eps)
             l2 = jnp.linalg.norm(jax.lax.stop_gradient(dh).astype(jnp.float32), axis=-1)  # pass 1: against the initial latent
-            logits_k = halt_head(h_new, finite) if sigmoid_head else jnp.zeros((B, 1), jnp.float32)
+            logits_k = halt_head(h_new, finite) if (sigmoid_head and not latent_thresh_head) else jnp.zeros((B, 1), jnp.float32)
             nonfinite = nonfinite | ~finite
             carry = (z_cells, out, logits, nonfinite, (mem_k, mem_v))
             return carry, (logits, logits_k, l2, nonfinite, latent_res, h_new)
@@ -462,9 +466,24 @@ class FPRMMemHaltActorValue(nn.Module):
             lp_q, lp_p = jax.nn.log_softmax(z_q, axis=-1), jax.nn.log_softmax(z_p, axis=-1)
             kl_t = jnp.sum(jnp.exp(lp_q) * (lp_q - lp_p), axis=-1)
         kl_t = jax.lax.stop_gradient(kl_t).astype(jnp.float32)
-        sig_t = l2_t if self.halting and self.halt_criterion == 'l2' else kl_t
+        sig_t = l2_t if self.halting and self.halt_criterion in ('l2', 'l2_sigmoid') else kl_t
         # row n: S_(n+1), whether pass n+1 agrees with pass n (row T repeats S_T; pass T never decides)
         sig_next = jnp.concatenate([sig_t[1:], sig_t[-1:]], axis=0)
+        if latent_thresh_head:
+            # Bounded latent-conditioned log-threshold on lookahead S_(n+1):
+            #   log theta(h_n) = log(halt_threshold) + b + Delta * tanh(w . rms_norm(h_n))
+            #   logit_n = alpha * (log theta(h_n) - log(S_(n+1) + eps)), fixed alpha > 0.
+            p = self.variables['params']['halt_linear']
+            sg = (lambda v: v) if self.halt_head_grad else jax.lax.stop_gradient
+            h_in = sg(rms_norm(readout_latent_t, eps=cfg.rms_norm_eps)).astype(jnp.float32)
+            log_theta = (
+                math.log(max(self.halt_threshold, _KL_EPS))
+                + p['bias'][0]
+                + self.halt_thresh_mod_max * jnp.tanh((h_in @ p['kernel'])[..., 0])
+            )
+            log_sig = jnp.log(jnp.maximum(sig_next, 0.0) + _KL_EPS)
+            logit = self.halt_thresh_alpha * (log_theta - log_sig)
+            head_t = jnp.where(~nonfinite_t[..., None], jnp.stack([logit, jnp.zeros_like(logit)], axis=-1), 0.0)
 
         self.sow('intermediates', 'policy_kl_t', kl_t)
         self.sow('intermediates', 'halt_signal_t', sig_t)
@@ -475,7 +494,8 @@ class FPRMMemHaltActorValue(nn.Module):
             c = jnp.asarray(halt_steps, jnp.int32).reshape(B)
         elif not sigmoid_head:  # 'kl' / 'l2': the first decision pass n whose next pass agrees, d(n, n+1) < threshold
             n, dec = _decision_passes(T, min_iters)
-            c = jnp.min(jnp.where(dec & (sig_next < self.halt_threshold), n, T), axis=0).astype(jnp.int32)
+            thresh = self.halt_threshold if halt_threshold is None else jnp.asarray(halt_threshold, jnp.float32).reshape(1, -1)
+            c = jnp.min(jnp.where(dec & (sig_next < thresh), n, T), axis=0).astype(jnp.int32)
         else:
             c = None
         if sigmoid_head:

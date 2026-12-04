@@ -145,10 +145,16 @@ class Args:
                                           # always act with pass C) | 'v' (variable: halt by halt_criterion, at most C passes)
     value_iters: int = 8                  # fprm_mem: core calls of the critic (a separate FPRM, fixed budget)
     min_think_iters: int = 1              # act_iters=C:v: earliest pass that may halt
-    halt_criterion: str = 'sigmoid'       # act_iters=C:v: 'kl' (halt at n once KL(pi_(n+1) || pi_n) < halt_threshold) | 'l2' (once
-                                          # ||rms_norm(h_(n+1)) - rms_norm(h_n)|| < halt_threshold, h the readout latent) | 'sigmoid'
-                                          # (learned stochastic yes/no halt h_n = sigmoid(w . rms_norm(h_n) + b); the halting objectives below)
-    halt_threshold: float = 1e-3          # halt_criterion='kl' / 'l2': the threshold
+    halt_criterion: str = 'sigmoid'       # act_iters=C:v: 'kl' | 'l2' (deterministic lookahead) | 'sigmoid' (learned yes/no halt) |
+                                          # 'kl_sigmoid' | 'l2_sigmoid' (bounded latent-conditioned soft threshold on lookahead log S_(n+1))
+    halt_threshold: float = 1e-3          # 'kl'/'l2': threshold (or init value for halt_thresh_es / kl_sigmoid / l2_sigmoid)
+    halt_thresh_alpha: float = 2.0        # 'kl_sigmoid' / 'l2_sigmoid': fixed sharpness alpha > 0 on (log theta(h_n) - log S_(n+1))
+    halt_thresh_mod_max: float = 3.0      # 'kl_sigmoid' / 'l2_sigmoid': max latent modulation +/-Delta in nats around base log-threshold
+    halt_thresh_es: bool = False          # halt_criterion='kl' / 'l2': adapt log(halt_threshold) by per-env 1-D ES on rollout returns
+    halt_thresh_es_sigma: float = 0.5     # log-space perturbation std for per-env thresholds log_theta_b = log_theta + sigma * eps_b
+    halt_thresh_es_lr: float = 0.15       # step size on log_theta per rollout (multiplied by corr(eps, fitness) in [-1, 1])
+    halt_thresh_es_min: float = 1e-6      # lower clamp on adapted halt_threshold
+    halt_thresh_es_max: float = 10.0      # upper clamp on adapted halt_threshold
     halt_head_grad: bool = False          # 'sigmoid': let the halting loss backpropagate into the trunk through the halting head
     halt_sg_survival: bool = False        # 'sigmoid': log p(c|s) passes no gradient through the continue terms log(1 - h_c'), c' < c
     halt_kl_reverse: bool = False         # KL_n = KL(pi_(n-1) || pi_n), the expectation under the acting policy
@@ -188,6 +194,7 @@ class PPOTrainingState(TrainState):
     env_steps: float
     loss_scale: Any  # () float32, dynamic fp16 loss scale (unused unless compute_dtype=float16 and dynamic_loss_scale)
     loss_scale_good_steps: Any  # () int32, consecutive finite-gradient steps since the last scale change
+    log_halt_threshold: Any  # () float32, log(halt_threshold) adapted by halt_thresh_es (constant otherwise)
 
 
 class Transition(NamedTuple):
@@ -286,6 +293,15 @@ def sac_halt_losses(q_t, lp_t, G, c, d, tau, min_iters):
     return pi_loss, q_loss, metrics
 
 
+def es_threshold_update(log_theta, eps, fitness, lr, log_min, log_max):
+    """1-D ES update on log(halt_threshold) from per-env perturbations `eps` [B] and rollout `fitness` [B]."""
+    f_std = jnp.std(fitness)
+    z = jnp.where(f_std > 1e-8, (fitness - jnp.mean(fitness)) / (f_std + 1e-8), 0.0)
+    corr = jnp.mean(eps * z)
+    new_log_theta = jnp.clip(log_theta + lr * corr, log_min, log_max)
+    return new_log_theta, corr, f_std
+
+
 def value_loss(values, targets, mask=None):
     """MSE value loss (0.25 * mean((targets - values)^2)). values [T, B] with mask [T, B]: each
     state's loss is the mean over its masked passes."""
@@ -370,7 +386,9 @@ def make_inference_fn(actor_critic_network, stochastic_halt: bool = False):
             halt_kw = {}
             if stochastic_halt and not deterministic:
                 key_sample, key_halt = jax.random.split(key_sample)
-                halt_kw = {'halt_key': key_halt}
+                halt_kw['halt_key'] = key_halt
+            if params.get('halt_threshold') is not None:
+                halt_kw['halt_threshold'] = params['halt_threshold']
             (policy_dist, value), inter = actor_critic_network.apply(
                 params['policy'],
                 inputs,
@@ -517,7 +535,13 @@ def main(args: Args):
     has_cell_mask = getattr(env, 'has_cell_mask', False)    # True = last cell channel is valid_mask (0 = masked padding)
     action_head = args.action_head or getattr(env, 'action_head', 'readout')
     assert action_head in ('readout', 'action_tokens'), f"action_head must be 'readout' or 'action_tokens', got {action_head!r}"
-    stochastic_halt = args.variable_budget and args.halt_criterion == 'sigmoid'
+    stochastic_halt = args.variable_budget and args.halt_criterion in ('sigmoid', 'kl_sigmoid', 'l2_sigmoid')
+    use_thresh_es = args.variable_budget and args.halt_criterion in ('kl', 'l2') and args.halt_thresh_es
+    assert not args.halt_thresh_es or (args.variable_budget and args.halt_criterion in ('kl', 'l2')), \
+        "halt_thresh_es requires act_iters=C:v with halt_criterion='kl' or 'l2'"
+    assert not use_thresh_es or args.num_envs % 2 == 0, "halt_thresh_es requires even num_envs (antithetic sampling)"
+    es_log_min = float(np.log(args.halt_thresh_es_min))
+    es_log_max = float(np.log(args.halt_thresh_es_max))
     assert args.halt_objective in ('pg', 'sac'), f"halt_objective must be 'pg' or 'sac', got {args.halt_objective!r}"
     assert args.policy_param != 'mix' or (stochastic_halt and args.halt_objective == 'pg'), \
         "policy_param='mix' needs act_iters=C:v with halt_criterion=sigmoid and halt_objective='pg'"
@@ -545,6 +569,8 @@ def main(args: Args):
             halt_criterion=args.halt_criterion,
             halt_q_head=stochastic_halt and args.halt_objective == 'sac',
             halt_threshold=args.halt_threshold,
+            halt_thresh_alpha=args.halt_thresh_alpha,
+            halt_thresh_mod_max=args.halt_thresh_mod_max,
             halt_head_grad=args.halt_head_grad,
             halt_sg_survival=args.halt_sg_survival,
             halt_kl_reverse=args.halt_kl_reverse,
@@ -600,6 +626,7 @@ def main(args: Args):
         env_steps=jnp.zeros((), dtype=jnp.float32),
         loss_scale=jnp.asarray(args.loss_scale_init, jnp.float32),
         loss_scale_good_steps=jnp.zeros((), jnp.int32),
+        log_halt_threshold=jnp.log(jnp.asarray(args.halt_threshold, jnp.float32)),
     )
     make_policy = make_inference_fn(actor_critic_network, stochastic_halt)
 
@@ -643,16 +670,26 @@ def main(args: Args):
 
     @jax.jit
     def data_collect_step(training_state, env_state, key_generate_rollout):
+        key_rollout, key_es = jax.random.split(key_generate_rollout)
+        if use_thresh_es:
+            half = jax.random.normal(key_es, (args.num_envs // 2,), dtype=jnp.float32)
+            es_eps = jnp.concatenate([half, -half], axis=0)
+            theta_b = jnp.exp(jnp.clip(
+                training_state.log_halt_threshold + args.halt_thresh_es_sigma * es_eps, es_log_min, es_log_max
+            ))
+        else:
+            es_eps, theta_b = jnp.zeros((args.num_envs,), dtype=jnp.float32), None
         policy = make_policy({
             'policy': training_state.params,
             'normalizer': None,
+            'halt_threshold': theta_b,
         })
 
         env_state, data = generate_unroll(
             env,
             env_state,
             policy,
-            key_generate_rollout,
+            key_rollout,
             args.rollout_length,
             extra_fields=('truncation',),
         )
@@ -661,7 +698,7 @@ def main(args: Args):
             env_steps=training_state.env_steps + args.rollout_length * args.num_envs,
         )
 
-        return training_state, env_state, data
+        return training_state, env_state, data, es_eps
 
     def compute_ppo_loss(params, normalizer_params, data, rng, progress):
         data, value_targets, advantages = data
@@ -801,7 +838,7 @@ def main(args: Args):
         return (training_state.env_steps / args.num_timesteps).astype(jnp.float32)
 
     @jax.jit
-    def learn_step(training_state, data, key_sgd):
+    def learn_step(training_state, data, key_sgd, es_eps):
 
         def _train_minibatch_step(training_state, key_loss, data):
             if use_loss_scale:
@@ -933,6 +970,17 @@ def main(args: Args):
         metrics = jax.tree_util.tree_map(lambda s: s / n, metric_sum)
         if args.target_kl > 0.0:
             metrics['kl_stop_frac'] = 1.0 - n / num_updates
+        if use_thresh_es:
+            # Score each perturbed per-env threshold by its mean rollout compute-discounted return target.
+            fitness = jnp.mean(value_targets, axis=0)  # [num_envs]
+            new_log_theta, es_corr, es_fit_std = es_threshold_update(
+                training_state.log_halt_threshold, es_eps, fitness,
+                args.halt_thresh_es_lr, es_log_min, es_log_max,
+            )
+            training_state = training_state.replace(log_halt_threshold=new_log_theta)
+            metrics['halt_threshold'] = jnp.exp(new_log_theta)
+            metrics['halt_thresh_es_corr'] = es_corr
+            metrics['halt_thresh_es_fit_std'] = es_fit_std
 
         return training_state, metrics
 
@@ -944,12 +992,12 @@ def main(args: Args):
         key_sgd, key_generate_unroll, key = jax.random.split(key, 3)
 
         data_collect_start = time.time()
-        training_state, env_state, training_data = data_collect_step(training_state, env_state, key_generate_unroll)
+        training_state, env_state, training_data, es_eps = data_collect_step(training_state, env_state, key_generate_unroll)
         jax.block_until_ready(training_data)
         data_collect_step_time += time.time() - data_collect_start
 
         learn_step_start = time.time()
-        training_state, training_metrics = learn_step(training_state, training_data, key_sgd)
+        training_state, training_metrics = learn_step(training_state, training_data, key_sgd, es_eps)
         jax.block_until_ready(training_metrics)
         learn_step_time += time.time() - learn_step_start
 
@@ -992,7 +1040,11 @@ def main(args: Args):
                 **singular_value_stats(training_state.params),
             }
 
-            eval_params = {'policy': training_state.params, 'normalizer': None}
+            eval_params = {
+                'policy': training_state.params,
+                'normalizer': None,
+                'halt_threshold': jnp.exp(training_state.log_halt_threshold) if use_thresh_es else None,
+            }
             metrics = evaluator.run_evaluation(policy_params=eval_params, training_metrics=metrics)
             metrics = sample_evaluator.run_evaluation(policy_params=eval_params, training_metrics=metrics)
 
