@@ -92,6 +92,7 @@ def make_env(args):
         config.episode_length = getattr(args, 'maze_episode_length', 40)
         config.optimal_horizon = getattr(args, 'maze_optimal_horizon', False)
         config.max_mistakes = getattr(args, 'maze_max_mistakes', -1)
+        config.size_zipf_s = getattr(args, 'maze_size_zipf_s', 1.0)
         config.eval_episode_length = getattr(args, 'maze_eval_episode_length', 0) or config.episode_length
         if config.max_mistakes >= 0:
             config.episode_length = max(config.episode_length, bank_max_opt(config.grid_size, config.train_split) + 2 * config.max_mistakes)

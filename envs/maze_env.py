@@ -7,9 +7,11 @@ perpendicular directions (half probability each); moving into a wall or off the 
 
 Instances are drawn from level banks <DATA_DIR>/<N>x<N>/<split>.npz (walls [L, N, N] uint8, start [L, 2] int16,
 goal [L, 2] int16, opt [L] int16 shortest-path length, num_open [L] int16), built by data_scripts/build_maze_banks.py
-with disjoint wall layouts between train and test splits. Training resets (`reset`) draw the optimal length uniformly
-from the lengths in the bank, then an instance of that length uniformly; evaluation resets (`eval_reset`) draw an
-instance uniformly from the bank.
+with disjoint wall layouts between train and test splits. When `size_zipf_s >= 0` (default 1.0), both training
+(`reset`) and evaluation (`eval_reset`) draw an active sub-maze size rank r in {1..M} (smallest to largest) from a
+Zipfian distribution P(r) proportional to r^(-size_zipf_s), then an instance of that size uniformly. When
+`size_zipf_s < 0`, `reset` draws the optimal length uniformly (then an instance of that length uniformly) and
+`eval_reset` draws uniformly from the bank.
 
 Observation: 4 binary planes per cell (channel 0 = wall, channel 1 = agent, channel 2 = goal, channel 3 = valid_mask
 which is 1 inside the active k x k sub-maze and 0 in canvas padding), cell-major flat vector of size N*N*4
@@ -60,6 +62,7 @@ def default_config() -> config_dict.ConfigDict:
         solve_reward=1.0,
         optimal_horizon=False,     # terminate unsolved episodes after opt steps (same as max_mistakes=0)
         max_mistakes=-1,           # >= 0: terminate unsolved episodes after opt + 2 * max_mistakes steps
+        size_zipf_s=1.0,           # >= 0: Zipfian exponent over sorted maze sizes (P(rank r) ~ r^-s); < 0: legacy sampling
     )
 
 
@@ -73,8 +76,15 @@ class MazeEnv:
         self.action_head = 'readout'
         self.slip_prob = float(config.get('slip_prob', 0.15))
         assert 0.0 <= self.slip_prob <= 1.0, f"slip_prob must be in [0, 1], got {self.slip_prob}"
+        self.size_zipf_s = float(config.get('size_zipf_s', 1.0))
         self.train_bank = train_bank if train_bank is not None else load_bank(self.m, config.train_split)
         self.eval_bank = eval_bank if eval_bank is not None else load_bank(self.m, config.eval_split)
+        if self.size_zipf_s >= 0.0:
+            self._train_size_logits = _zipf_logits(self.train_bank['size_slice_start'].shape[0], self.size_zipf_s)
+            self._eval_size_logits = _zipf_logits(self.eval_bank['size_slice_start'].shape[0], self.size_zipf_s)
+        else:
+            self._train_size_logits = None
+            self._eval_size_logits = None
 
     @property
     def action_size(self): return 4
@@ -124,10 +134,14 @@ class MazeEnv:
             info={'rng': rng, 'target_goal': jnp.zeros((0,), jnp.float32)},
         )
 
-    def _reset_from_bank(self, rng: jax.Array, bank, by_length: bool = False) -> State:
-        rng, key, key_len = jax.random.split(rng, 3)
-        if by_length:
-            j = jax.random.randint(key_len, (), 0, bank['slice_start'].shape[0])
+    def _reset_from_bank(self, rng: jax.Array, bank, by_length: bool = False, size_logits=None) -> State:
+        rng, key, key_grp = jax.random.split(rng, 3)
+        if size_logits is not None:
+            r = jax.random.categorical(key_grp, size_logits)
+            pos_in_order = bank['size_slice_start'][r] + jax.random.randint(key, (), 0, bank['size_slice_count'][r])
+            idx = bank['size_order'][pos_in_order]
+        elif by_length:
+            j = jax.random.randint(key_grp, (), 0, bank['slice_start'].shape[0])
             idx = bank['slice_start'][j] + jax.random.randint(key, (), 0, bank['slice_count'][j])
         else:
             idx = jax.random.randint(key, (), 0, bank['walls'].shape[0])
@@ -142,10 +156,10 @@ class MazeEnv:
         return self._make_state(rng, data)
 
     def reset(self, rng: jax.Array) -> State:
-        return self._reset_from_bank(rng, self.train_bank, by_length=True)
+        return self._reset_from_bank(rng, self.train_bank, by_length=True, size_logits=self._train_size_logits)
 
     def eval_reset(self, rng: jax.Array) -> State:
-        return self._reset_from_bank(rng, self.eval_bank, by_length=False)
+        return self._reset_from_bank(rng, self.eval_bank, by_length=False, size_logits=self._eval_size_logits)
 
     def step(self, state: State, action: jax.Array) -> State:
         d = state.data
@@ -173,8 +187,14 @@ class MazeEnv:
         )
 
 
+def _zipf_logits(n_sizes: int, s: float) -> jax.Array:
+    """Unnormalized log-probabilities -s * log(r) for ranks r = 1..n_sizes (smaller mazes have smaller rank)."""
+    ranks = np.arange(1, n_sizes + 1, dtype=np.float32)
+    return jnp.asarray(-s * np.log(ranks), dtype=jnp.float32)
+
+
 def pack_bank(walls, start, goal, opt, maze_size=None):
-    """Build the sorted-by-opt bank dict expected by MazeEnv (usable both from .npz files and in tests)."""
+    """Build the sorted-by-opt (with maze_size index) bank dict expected by MazeEnv."""
     walls = np.asarray(walls, dtype=np.int32)
     start = np.asarray(start, dtype=np.int32)
     goal = np.asarray(goal, dtype=np.int32)
@@ -186,15 +206,24 @@ def pack_bank(walls, start, goal, opt, maze_size=None):
     order = np.argsort(opt, kind='stable')
     order = order[opt[order] > 0]  # drop degenerate start == goal instances
     opt_s = opt[order]
+    ms_s = maze_size[order]
     _, slice_start, slice_count = np.unique(opt_s, return_index=True, return_counts=True)
+    size_order = np.argsort(ms_s, kind='stable')
+    unique_sizes, size_slice_start, size_slice_count = np.unique(
+        ms_s[size_order], return_index=True, return_counts=True,
+    )
     return dict(
         walls=jnp.asarray(walls[order]),
         start=jnp.asarray(start[order]),
         goal=jnp.asarray(goal[order]),
         opt=jnp.asarray(opt_s),
-        maze_size=jnp.asarray(maze_size[order]),
+        maze_size=jnp.asarray(ms_s),
         slice_start=jnp.asarray(slice_start.astype(np.int32)),
         slice_count=jnp.asarray(slice_count.astype(np.int32)),
+        size_order=jnp.asarray(size_order.astype(np.int32)),
+        unique_sizes=jnp.asarray(unique_sizes.astype(np.int32)),
+        size_slice_start=jnp.asarray(size_slice_start.astype(np.int32)),
+        size_slice_count=jnp.asarray(size_slice_count.astype(np.int32)),
     )
 
 

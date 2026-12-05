@@ -92,3 +92,48 @@ def test_fprm_mem_halt_q_head_trunk_isolated():
     assert np.linalg.norm(np.asarray(grads['params']['halt_q_linear']['bias'])) > 0.0
     core_grad_norm = sum(float(jnp.linalg.norm(v)) for v in jax.tree_util.tree_leaves(grads['params']['core']))
     assert core_grad_norm == 0.0
+
+
+def test_sac_halt_losses_q_centering_invariance():
+    # Shifting Q_tilde(h_n, k) = Q(h_n, k) - V(s) with exact Bellman shift -(1 - d) * V(s) on continue
+    # must produce identical q_loss, continue gain, and policy gradients wrt lp_t.
+    T, B = 5, 2
+    d, tau, min_iters = 0.995, 1e-3, 1
+    q_t = jnp.array([
+        [[0.20, 0.50], [0.10, 0.40]],
+        [[0.35, 0.60], [0.25, 0.55]],
+        [[0.70, 0.45], [0.40, 0.65]],
+        [[0.80, 0.75], [0.60, 0.80]],
+        [[0.85, 0.10], [0.90, 0.10]],
+    ], dtype=jnp.float32)
+    logits = jnp.array([
+        [[0.1, 0.0], [-0.2, 0.0]],
+        [[-0.3, 0.0], [0.4, 0.0]],
+        [[0.5, 0.0], [-0.1, 0.0]],
+        [[0.2, 0.0], [0.2, 0.0]],
+        [[0.0, 0.0], [0.0, 0.0]],
+    ], dtype=jnp.float32)
+    lp_t = jax.nn.log_softmax(logits, axis=-1)
+    G = jnp.array([0.8, 0.95], dtype=jnp.float32)
+    V = jnp.array([0.65, 0.72], dtype=jnp.float32)
+    c = jnp.array([3, 5], dtype=jnp.int32)
+
+    _, q_loss_raw, m_raw = sac_halt_losses(q_t, lp_t, G, c, d, tau, min_iters)
+    q_tilde = q_t - V[None, :, None]
+    _, q_loss_ctr, m_ctr = sac_halt_losses(q_tilde, lp_t, G, c, d, tau, min_iters, baseline=V)
+
+    np.testing.assert_allclose(float(q_loss_ctr), float(q_loss_raw), atol=1e-6)
+    np.testing.assert_allclose(float(m_ctr['halt_q_halt_loss']), float(m_raw['halt_q_halt_loss']), atol=1e-6)
+    np.testing.assert_allclose(float(m_ctr['halt_q_cont_loss']), float(m_raw['halt_q_cont_loss']), atol=1e-6)
+    np.testing.assert_allclose(float(m_ctr['halt_soft_continue_gain']), float(m_raw['halt_soft_continue_gain']), atol=1e-6)
+
+    g_logits_raw = jax.grad(lambda z: sac_halt_losses(q_t, jax.nn.log_softmax(z, axis=-1), G, c, d, tau, min_iters)[0])(logits)
+    g_logits_ctr = jax.grad(lambda z: sac_halt_losses(q_tilde, jax.nn.log_softmax(z, axis=-1), G, c, d, tau, min_iters, baseline=V)[0])(logits)
+    np.testing.assert_allclose(np.asarray(g_logits_ctr), np.asarray(g_logits_raw), atol=1e-6)
+
+    # Cold-start check: at Q_tilde = 0, G = V, c = 1, halt target is 0 (no +V cold-start bias).
+    _, q_loss_zero, m_zero = sac_halt_losses(
+        jnp.zeros_like(q_t), lp_t, V, jnp.ones((B,), jnp.int32), d, tau, min_iters, baseline=V,
+    )
+    np.testing.assert_allclose(float(m_zero['halt_q_halt_loss']), 0.0, atol=1e-7)
+    np.testing.assert_allclose(float(q_loss_zero), 0.0, atol=1e-7)

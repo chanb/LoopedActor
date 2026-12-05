@@ -86,6 +86,7 @@ class Args:
     maze_eval_episode_length: int = 0             # maze-*: steps per evaluation (eval/test_*) episode; 0 = maze_episode_length
     maze_optimal_horizon: bool = False            # maze-*: an unsolved episode terminates (reward 0) after the maze's optimal length
     maze_max_mistakes: int = -1                   # maze-*: >= 0 terminates unsolved episodes after opt + 2 * this steps
+    maze_size_zipf_s: float = -1.0                 # maze-*: >= 0 Zipfian exponent over sorted maze sizes (P(rank r) ~ r^-s); < 0 legacy sampling
 
     # algorithm
     num_timesteps: int = 50000000
@@ -168,6 +169,7 @@ class Args:
     halt_objective: str = 'pg'            # 'sigmoid' halting: 'pg' = log p(c|s) inside PPO's ratio;
                                           # 'sac' = discrete SAC on the thinking MDP with a learned 2-output Q(h_n) critic (passes 1..c only, no IS)
     halt_soft_tau: float = 1e-3           # halt_objective='sac': entropy temperature of the halting decisions only
+    halt_q_center: bool = False           # halt_objective='sac': center thinking Q(h_n, k) by state value baseline V(s) (exact shifted Bellman targets)
     halt_clip: str = 'joint'              # halt_objective='pg': PPO clip of one ratio over log p(path) + log pi_c(a|s) ('joint'),
                                           # or of pi_c(a|s) apart from p(path) as a whole ('path') or from each decision ('each')
     halt_prior_coef: float = 0.0          # 'sigmoid' halting: weight of KL(p_n || q) at every decision pass, decayed linearly
@@ -247,24 +249,29 @@ def halt_signal_diag(x, gain, mask, head_logit, prefix, n_bins=5, newton_iters=2
     return {f'halt_diag/{prefix}_{k}': jax.lax.stop_gradient(v) for k, v in out.items()}
 
 
-def sac_halt_losses(q_t, lp_t, G, c, d, tau, min_iters):
+def sac_halt_losses(q_t, lp_t, G, c, d, tau, min_iters, baseline=None):
     """Discrete SAC on the thinking MDP using only executed passes 1..c (zero lookahead, zero IS, no max_c).
 
     q_t: [T, B, 2] predicted (Q(h_n, halt), Q(h_n, continue)) for pass n = 1..T.
     lp_t: [T, B, 2] halting log-probs (log h_n, log(1 - h_n)).
     G: [B] return target (already carrying d^(c - 1)); c: [B] int32 sampled think time in 1..T.
+    baseline: optional [B] state-only V(s) baseline. When given, q_t predicts centered advantages
+      Q_tilde(h_n, k) = Q(h_n, k) - V(s) with exact shifted Bellman targets:
+        halt target:     G * d^(1 - c) - V(s)
+        continue target: d * W_tilde_(n+1) - (1 - d) * V(s)
     Returns (pi_loss, q_loss, metrics).
     """
     T = q_t.shape[0]
     n = jnp.arange(1, T + 1)[:, None]  # [T, 1]
     c_i = c.astype(jnp.int32)
+    b = jnp.zeros_like(G) if baseline is None else jax.lax.stop_gradient(baseline)  # [B]
 
-    # 1. Halt Q-target at the executed halting pass n = c: undiscounted return G * d^(1 - c).
-    G_undisc = jax.lax.stop_gradient(G * d ** (1.0 - c_i.astype(jnp.float32)))  # [B]
+    # 1. Halt Q-target at the executed halting pass n = c: undiscounted return G * d^(1 - c) - V(s).
+    G_undisc = jax.lax.stop_gradient(G * d ** (1.0 - c_i.astype(jnp.float32)) - b)  # [B]
     q_halt_c = jnp.take_along_axis(q_t[..., 0], (c_i - 1)[None], axis=0)[0]  # [B]
     q_halt_loss = 0.5 * jnp.mean((q_halt_c - G_undisc) ** 2)
 
-    # 2. Continue Q-target at executed continue passes min_iters <= n < c: d * W_(n+1) from the next executed pass.
+    # 2. Continue Q-target at executed continue passes min_iters <= n < c: d * W_(n+1) - (1 - d) * V(s).
     #    At n + 1 == T (forced-halt cap), W_T = Q(h_T, halt); otherwise W_m = sum_k p_m(k) (Q_m(k) - tau log p_m(k)).
     p_sg = jax.lax.stop_gradient(jnp.exp(lp_t))
     lp_sg = jax.lax.stop_gradient(lp_t)
@@ -272,7 +279,8 @@ def sac_halt_losses(q_t, lp_t, G, c, d, tau, min_iters):
     W = jnp.where(n == T, q_sg[..., 0], jnp.sum(p_sg * (q_sg - tau * lp_sg), axis=-1))  # [T, B]
     W_next = jnp.concatenate([W[1:], W[-1:]], axis=0)  # row n - 1 holds W_(n+1)
     cont_mask = (n >= min_iters) & (n < c_i[None])  # [T, B]: passes where we actually continued (so n + 1 <= c)
-    q_cont_err = (q_t[..., 1] - jax.lax.stop_gradient(d * W_next)) ** 2
+    cont_target = jax.lax.stop_gradient(d * W_next - (1.0 - d) * b[None])
+    q_cont_err = (q_t[..., 1] - cont_target) ** 2
     q_cont_loss = 0.5 * jnp.sum(jnp.where(cont_mask, q_cont_err, 0.0)) / jnp.maximum(jnp.sum(cont_mask), 1.0)
     q_loss = q_halt_loss + q_cont_loss
 
@@ -786,6 +794,7 @@ def main(args: Args):
             q_t = inter['intermediates']['halt_q_t'][0]              # [T, B, 2]
             pi_loss, q_loss, sac_metrics = sac_halt_losses(
                 q_t, lp_t, value_targets, c, args.discount_compute, args.halt_soft_tau, args.min_think_iters,
+                baseline=data.value if args.halt_q_center else None,
             )
             halt_loss = pi_loss + q_loss
             halt_metrics.update(sac_metrics)

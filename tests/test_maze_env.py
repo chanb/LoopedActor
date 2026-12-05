@@ -279,3 +279,41 @@ def test_cell_mask_zero_attention_influence(cell_rope):
         np.asarray(i2['intermediates']['latent_residual_t'][0]),
         atol=1e-6, rtol=0.0,
     )
+
+
+def test_zipfian_maze_size_sampling():
+    _, _, tr_bank, te_bank = _make_synthetic_upto_bank(n=7, train_mazes=8, test_mazes=4, seed=3)
+    n_trials = 6000
+    keys = jax.random.split(jax.random.PRNGKey(42), n_trials)
+
+    # Zipf(s=1.0) over k in {3, 5, 7}: P(r) ~ [1, 1/2, 1/3] -> [6/11, 3/11, 2/11]
+    cfg = default_config()
+    cfg.grid_size = 7
+    cfg.size_zipf_s = 1.0
+    env = MazeEnv(cfg, train_bank=tr_bank, eval_bank=te_bank)
+    expected_s1 = np.array([1.0, 0.5, 1.0 / 3.0])
+    expected_s1 /= expected_s1.sum()
+    for reset_fn in (env.reset, env.eval_reset):
+        sizes = np.asarray(jax.vmap(reset_fn)(keys).data.maze_size)
+        emp = np.array([np.mean(sizes == k) for k in (3, 5, 7)])
+        np.testing.assert_allclose(emp, expected_s1, atol=0.025)
+
+    # Steeper Zipf(s=2.0) puts even more mass on smaller mazes: [1, 1/4, 1/9]
+    cfg2 = default_config()
+    cfg2.grid_size = 7
+    cfg2.size_zipf_s = 2.0
+    env2 = MazeEnv(cfg2, train_bank=tr_bank, eval_bank=te_bank)
+    expected_s2 = np.array([1.0, 0.25, 1.0 / 9.0])
+    expected_s2 /= expected_s2.sum()
+    sizes2 = np.asarray(jax.vmap(env2.reset)(keys).data.maze_size)
+    emp2 = np.array([np.mean(sizes2 == k) for k in (3, 5, 7)])
+    np.testing.assert_allclose(emp2, expected_s2, atol=0.025)
+
+    # Legacy mode (size_zipf_s < 0): eval_reset draws uniformly across the bank (equal counts per size -> 1/3 each)
+    cfg_leg = default_config()
+    cfg_leg.grid_size = 7
+    cfg_leg.size_zipf_s = -1.0
+    env_leg = MazeEnv(cfg_leg, train_bank=tr_bank, eval_bank=te_bank)
+    sizes_leg = np.asarray(jax.vmap(env_leg.eval_reset)(keys).data.maze_size)
+    emp_leg = np.array([np.mean(sizes_leg == k) for k in (3, 5, 7)])
+    np.testing.assert_allclose(emp_leg, np.full(3, 1.0 / 3.0), atol=0.025)
