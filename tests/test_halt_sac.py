@@ -137,3 +137,59 @@ def test_sac_halt_losses_q_centering_invariance():
     )
     np.testing.assert_allclose(float(m_zero['halt_q_halt_loss']), 0.0, atol=1e-7)
     np.testing.assert_allclose(float(q_loss_zero), 0.0, atol=1e-7)
+
+
+def test_sql_halt_q_policy_and_losses():
+    tau = 0.05
+    net = FPRMMemHaltActorValue(
+        m=3, n=3,
+        config=FPRMConfig(d_model=16, num_heads=2, num_layers=1, mlp_round_to=16),
+        max_think_iters=4, min_think_iters=1, halting=True, halt_criterion='sigmoid',
+        halt_q_head=True, halt_q_policy=True, halt_soft_tau=tau,
+        value_iters=1, output_dim_1=4, obs_channels=4,
+        action_head='readout', cell_pos_embed=True, has_cell_mask=True,
+    )
+    x = jnp.ones((2, 3 * 3 * 4), dtype=jnp.float32)
+    params = net.init(jax.random.PRNGKey(0), x=x)
+    assert 'halt_q_linear' in params['params']
+    assert 'halt_linear' not in params['params']
+
+    # Perturb halt_q_linear so Q_halt != Q_continue and verify lp_t == log_softmax(q_t / tau).
+    params = {
+        'params': {
+            **params['params'],
+            'halt_q_linear': {
+                'kernel': jax.random.normal(jax.random.PRNGKey(1), params['params']['halt_q_linear']['kernel'].shape) * 0.1,
+                'bias': jnp.array([0.02, -0.03], dtype=jnp.float32),
+            },
+        }
+    }
+    (_, _), inter = net.apply(params, x, None, mutable=['intermediates'], halt_steps=jnp.array([2, 4], jnp.int32))
+    q_t = inter['intermediates']['halt_q_t'][0]
+    lp_t = inter['intermediates']['halt_step_log_probs'][0]
+    np.testing.assert_allclose(np.asarray(lp_t), np.asarray(jax.nn.log_softmax(q_t / tau, axis=-1)), atol=1e-6)
+
+    # SQL q_loss must match SAC q_loss at lp_t = log_softmax(q_t / tau), with pi_loss == 0 and baseline invariance.
+    G = jnp.array([1.0, 0.5], dtype=jnp.float32)
+    V = jnp.array([0.7, 0.4], dtype=jnp.float32)
+    c = jnp.array([2, 4], dtype=jnp.int32)
+    _, q_sac, _ = sac_halt_losses(q_t, lp_t, G, c, 0.995, tau, 1, baseline=V, sql=False)
+    pi_sql, q_sql, _ = sac_halt_losses(q_t, lp_t, G, c, 0.995, tau, 1, baseline=V, sql=True)
+    assert float(pi_sql) == 0.0
+    np.testing.assert_allclose(float(q_sql), float(q_sac), atol=1e-6)
+
+    # Trunk isolation: halt_q_linear gets finite non-zero grads, core gets zero.
+    def loss_fn(p):
+        (_, _), it = net.apply(p, x, None, mutable=['intermediates'], halt_steps=c)
+        pi_l, q_l, _ = sac_halt_losses(
+            it['intermediates']['halt_q_t'][0],
+            it['intermediates']['halt_step_log_probs'][0],
+            G, c, 0.995, tau, 1, baseline=V, sql=True,
+        )
+        return pi_l + q_l
+
+    grads = jax.grad(loss_fn)(params)
+    assert np.all(np.isfinite(np.asarray(grads['params']['halt_q_linear']['kernel'])))
+    assert np.linalg.norm(np.asarray(grads['params']['halt_q_linear']['bias'])) > 0.0
+    core_grad_norm = sum(float(jnp.linalg.norm(v)) for v in jax.tree_util.tree_leaves(grads['params']['core']))
+    assert core_grad_norm == 0.0

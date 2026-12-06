@@ -169,9 +169,10 @@ class Args:
     readout_token: str = 'thought'        # fprm_mem: readouts from the newest thought | 'sep' (the carried SEP token after the cells, present either way)
     halt_entropy_cost: float = 0.0        # 'sigmoid': entropy bonus on p(c|s) (the action entropy keeps entropy_cost)
     halt_objective: str = 'pg'            # 'sigmoid' halting: 'pg' = log p(c|s) inside PPO's ratio;
-                                          # 'sac' = discrete SAC on the thinking MDP with a learned 2-output Q(h_n) critic (passes 1..c only, no IS)
-    halt_soft_tau: float = 1e-3           # halt_objective='sac': entropy temperature of the halting decisions only
-    halt_q_center: bool = False           # halt_objective='sac': center thinking Q(h_n, k) by state value baseline V(s) (exact shifted Bellman targets)
+                                          # 'sac' = discrete SAC on the thinking MDP with a learned 2-output Q(h_n) critic (passes 1..c only, no IS);
+                                          # 'sql' = Soft Q-Learning using Q(h_n) / halt_soft_tau directly as halting logits (no separate halt_linear head)
+    halt_soft_tau: float = 1e-3           # halt_objective in ('sac', 'sql'): entropy temperature of the halting decisions only
+    halt_q_center: bool = False           # halt_objective in ('sac', 'sql'): center thinking Q(h_n, k) by state value baseline V(s) (exact shifted Bellman targets)
     halt_clip: str = 'joint'              # halt_objective='pg': PPO clip of one ratio over log p(path) + log pi_c(a|s) ('joint'),
                                           # or of pi_c(a|s) apart from p(path) as a whole ('path') or from each decision ('each')
     halt_prior_coef: float = 0.0          # 'sigmoid' halting: weight of KL(p_n || q) at every decision pass, decayed linearly
@@ -252,8 +253,8 @@ def halt_signal_diag(x, gain, mask, head_logit, prefix, n_bins=5, newton_iters=2
     return {f'halt_diag/{prefix}_{k}': jax.lax.stop_gradient(v) for k, v in out.items()}
 
 
-def sac_halt_losses(q_t, lp_t, G, c, d, tau, min_iters, baseline=None):
-    """Discrete SAC on the thinking MDP using only executed passes 1..c (zero lookahead, zero IS, no max_c).
+def sac_halt_losses(q_t, lp_t, G, c, d, tau, min_iters, baseline=None, sql=False):
+    """Discrete SAC / Soft Q-Learning on the thinking MDP using only executed passes 1..c (zero lookahead, zero IS, no max_c).
 
     q_t: [T, B, 2] predicted (Q(h_n, halt), Q(h_n, continue)) for pass n = 1..T.
     lp_t: [T, B, 2] halting log-probs (log h_n, log(1 - h_n)).
@@ -262,6 +263,8 @@ def sac_halt_losses(q_t, lp_t, G, c, d, tau, min_iters, baseline=None):
       Q_tilde(h_n, k) = Q(h_n, k) - V(s) with exact shifted Bellman targets:
         halt target:     G * d^(1 - c) - V(s)
         continue target: d * W_tilde_(n+1) - (1 - d) * V(s)
+    sql: when True (Soft Q-Learning, policy is softmax(q_t / tau)), uses the exact closed-form
+      W_m = tau * logsumexp(Q_m / tau) and returns pi_loss = 0.0.
     Returns (pi_loss, q_loss, metrics).
     """
     T = q_t.shape[0]
@@ -276,10 +279,14 @@ def sac_halt_losses(q_t, lp_t, G, c, d, tau, min_iters, baseline=None):
 
     # 2. Continue Q-target at executed continue passes min_iters <= n < c: d * W_(n+1) - (1 - d) * V(s).
     #    At n + 1 == T (forced-halt cap), W_T = Q(h_T, halt); otherwise W_m = sum_k p_m(k) (Q_m(k) - tau log p_m(k)).
-    p_sg = jax.lax.stop_gradient(jnp.exp(lp_t))
-    lp_sg = jax.lax.stop_gradient(lp_t)
     q_sg = jax.lax.stop_gradient(q_t)
-    W = jnp.where(n == T, q_sg[..., 0], jnp.sum(p_sg * (q_sg - tau * lp_sg), axis=-1))  # [T, B]
+    if sql:
+        W_soft = tau * jax.nn.logsumexp(q_sg / tau, axis=-1)
+    else:
+        p_sg = jax.lax.stop_gradient(jnp.exp(lp_t))
+        lp_sg = jax.lax.stop_gradient(lp_t)
+        W_soft = jnp.sum(p_sg * (q_sg - tau * lp_sg), axis=-1)
+    W = jnp.where(n == T, q_sg[..., 0], W_soft)  # [T, B]
     W_next = jnp.concatenate([W[1:], W[-1:]], axis=0)  # row n - 1 holds W_(n+1)
     cont_mask = (n >= min_iters) & (n < c_i[None])  # [T, B]: passes where we actually continued (so n + 1 <= c)
     cont_target = jax.lax.stop_gradient(d * W_next - (1.0 - d) * b[None])
@@ -289,8 +296,11 @@ def sac_halt_losses(q_t, lp_t, G, c, d, tau, min_iters, baseline=None):
 
     # 3. Discrete SAC policy update on executed decision passes min_iters <= n <= c (n < T).
     dec_mask = (n >= min_iters) & (n < T) & (n <= c_i[None])  # [T, B]
-    per_pass = d ** (n - 1.0) * jnp.sum(jnp.exp(lp_t) * (tau * lp_t - q_sg), axis=-1)
-    pi_loss = jnp.sum(jnp.where(dec_mask, per_pass, 0.0)) / c.shape[0]
+    if sql:
+        pi_loss = jnp.zeros((), dtype=q_loss.dtype)
+    else:
+        per_pass = d ** (n - 1.0) * jnp.sum(jnp.exp(lp_t) * (tau * lp_t - q_sg), axis=-1)
+        pi_loss = jnp.sum(jnp.where(dec_mask, per_pass, 0.0)) / c.shape[0]
 
     n_dec = jnp.maximum(jnp.sum(dec_mask), 1.0)
     metrics = {
@@ -553,7 +563,9 @@ def main(args: Args):
     assert not use_thresh_es or args.num_envs % 2 == 0, "halt_thresh_es requires even num_envs (antithetic sampling)"
     es_log_min = float(np.log(args.halt_thresh_es_min))
     es_log_max = float(np.log(args.halt_thresh_es_max))
-    assert args.halt_objective in ('pg', 'sac'), f"halt_objective must be 'pg' or 'sac', got {args.halt_objective!r}"
+    assert args.halt_objective in ('pg', 'sac', 'sql'), f"halt_objective must be 'pg', 'sac', or 'sql', got {args.halt_objective!r}"
+    assert args.halt_objective != 'sql' or (args.halt_prior_coef == 0.0 and args.halt_entropy_cost == 0.0), \
+        "halt_objective='sql' derives logits directly from halt_q_linear; halt_prior_coef and halt_entropy_cost must be 0 to avoid biasing Q"
     assert args.policy_param != 'mix' or (stochastic_halt and args.halt_objective == 'pg'), \
         "policy_param='mix' needs act_iters=C:v with halt_criterion=sigmoid and halt_objective='pg'"
 
@@ -579,7 +591,9 @@ def main(args: Args):
             max_think_iters=args.think_cap,
             min_think_iters=args.min_think_iters,
             halt_criterion=args.halt_criterion,
-            halt_q_head=stochastic_halt and args.halt_objective == 'sac',
+            halt_q_head=stochastic_halt and args.halt_objective in ('sac', 'sql'),
+            halt_q_policy=stochastic_halt and args.halt_objective == 'sql',
+            halt_soft_tau=args.halt_soft_tau,
             halt_threshold=args.halt_threshold,
             halt_thresh_alpha=args.halt_thresh_alpha,
             halt_thresh_mod_max=args.halt_thresh_mod_max,
@@ -716,7 +730,7 @@ def main(args: Args):
     def compute_ppo_loss(params, normalizer_params, data, rng, progress):
         data, value_targets, advantages = data
 
-        sac_halt = stochastic_halt and args.halt_objective == 'sac'
+        sac_halt = stochastic_halt and args.halt_objective in ('sac', 'sql')
         # The rollout's log mu(c, a | s), or log mu(a | s) alone when the halting head uses SAC.
         behaviour_action_log_probs = data.extras['policy_extras']['action_log_prob' if sac_halt else 'log_prob']
 
@@ -788,8 +802,12 @@ def main(args: Args):
             res_c = jnp.take_along_axis(inter['intermediates']['latent_residual_t'][0], c_idx[None], axis=0)
             halt_metrics['latent_res_at_c'] = jnp.mean(res_c)
             hp = params['params']
-            halt_metrics['halt_bias'] = hp['halt_linear']['bias'][0]
-            halt_metrics['halt_kernel_norm'] = jnp.linalg.norm(hp['halt_linear']['kernel'])
+            if 'halt_linear' in hp:
+                halt_metrics['halt_bias'] = hp['halt_linear']['bias'][0]
+                halt_metrics['halt_kernel_norm'] = jnp.linalg.norm(hp['halt_linear']['kernel'])
+            elif 'halt_q_linear' in hp:
+                halt_metrics['halt_bias'] = (hp['halt_q_linear']['bias'][0] - hp['halt_q_linear']['bias'][1]) / args.halt_soft_tau
+                halt_metrics['halt_kernel_norm'] = jnp.linalg.norm(hp['halt_q_linear']['kernel'])
         else:
             halt_log_prob, halt_entropy = 0.0, 0.0
         halt_loss = 0.0
@@ -800,6 +818,7 @@ def main(args: Args):
             pi_loss, q_loss, sac_metrics = sac_halt_losses(
                 q_t, lp_t, value_targets, c, args.discount_compute, args.halt_soft_tau, args.min_think_iters,
                 baseline=data.value if args.halt_q_center else None,
+                sql=(args.halt_objective == 'sql'),
             )
             halt_loss = pi_loss + q_loss
             halt_metrics.update(sac_metrics)
