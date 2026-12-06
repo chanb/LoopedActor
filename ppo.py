@@ -129,6 +129,8 @@ class Args:
     residual_scaling: bool = True         # --no-residual_scaling: plain pre-norm residuals in the FPRM core (no a1/b1 block scaling, no a2/b2 input mixing) — only sensible for non-looped baselines (no contractivity needed)
     xsa: bool = False                     # exclusive self attention (arXiv:2603.09078) in every FPRM attention layer: drop each token's
                                           # output component along its own value vector (per head, before o_proj)
+    ssmax: bool = False                   # SSMax-style adaptive temperature in every FPRM attention layer: multiply logits by
+                                          # softplus(ssmax_s) * log(K) per head, K = max(valid_keys, 2)
     mlp_round_to: int = 256               # GELU MLP hidden width rounded up to a multiple of this
     compute_dtype: str = 'float32'        # block computation dtype: 'float32' | 'float16' | 'bfloat16' (params, carried latent, heads stay float32);
                                           # bfloat16 is the safe choice: float16 activations can overflow (inf -> NaN), which loss scaling cannot fix
@@ -176,6 +178,7 @@ class Args:
                                           # to 0 over training; q favours continuing (0 = off)
     halt_prior_halt: float = 0.1          # q(halt); q(continue) = 1 - q(halt)
     cot_thought_norm: bool = False        # fprm_mem: RMS-normalize each thought before feeding it back
+    null_mem_token: bool = False          # fprm_mem: static <NULL> KV slot at memory index 0 (learned k_null, fixed v_null = 0), valid from pass 0
     init_checkpoint: str = ""             # if set, initializes every param group the checkpoint has (e.g. an iso_mem
                                            # checkpoint's core/actor_head/value_head) instead of a fresh random init;
                                            # groups the checkpoint lacks (e.g. the sigmoid halting head's halt_linear
@@ -562,6 +565,7 @@ def main(args: Args):
         num_layers=args.fprm_num_layers,
         residual_scaling=args.residual_scaling,
         xsa=args.xsa,
+        ssmax=args.ssmax,
         mlp_round_to=args.mlp_round_to,
         compute_dtype=args.compute_dtype,
     )
@@ -598,6 +602,7 @@ def main(args: Args):
             tokenizer=args.tokenizer,
             tokenizer_conv_features=args.tokenizer_conv_features,
             thought_norm=args.cot_thought_norm,
+            null_mem_token=args.null_mem_token,
         )
     elif args.architecture in ('single_block', 'multi_block'):
         actor_critic_network = TransformerActorValue(

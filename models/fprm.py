@@ -59,6 +59,9 @@ class FPRMConfig:
     # Exclusive self attention (XSA, Zhai 2026, arXiv:2603.09078): per head, remove from each token's attention output
     # its component along the token's own value vector, before the output projection. No parameters.
     xsa: bool = False
+    # SSMax-style adaptive temperature: multiply attention logits by softplus(ssmax_s) * log(K) per head,
+    # where K = max(valid_keys, 2), counteracting softmax dispersion as grid size or memory grows.
+    ssmax: bool = False
     rms_norm_eps: float = 1e-5
     # Mixed precision: dtype of the block computation ('float32' | 'float16' | 'bfloat16'). Parameters stay float32,
     # and so does the latent carried between core calls (FPRMCore casts its result back), so rounding error does not
@@ -96,6 +99,18 @@ def exclusive_self_attention(out, v, eps=1e-6):
     y, v = out.astype(jnp.float32), v.astype(jnp.float32)
     vn = v * jax.lax.rsqrt(jnp.maximum(jnp.sum(v * v, axis=-1, keepdims=True), eps * eps))
     return (y - jnp.sum(y * vn, axis=-1, keepdims=True) * vn).astype(out.dtype)
+
+
+# Inverse softplus of 1 / ln(10) (~0.4343), so softplus(SSMAX_INIT) * ln(10) == 1.0 at init.
+SSMAX_INIT = math.log(math.expm1(1.0 / math.log(10.0)))
+
+
+def ssmax_scale(ssmax_s, key_mask):
+    """Per-head SSMax inverse temperature: softplus(ssmax_s) * log(K), K = max(valid_keys, 2).
+    ssmax_s: [nh]; key_mask: [B, 1, 1|Q, K] bool -> returns [B, nh, 1|Q, 1] float32."""
+    k_count = jnp.maximum(jnp.sum(key_mask, axis=-1, keepdims=True).astype(jnp.float32), 2.0)
+    s = jax.nn.softplus(ssmax_s.astype(jnp.float32))[None, :, None, None]
+    return s * jnp.log(k_count)
 
 
 def round_up_to_multiple(value, multiple):
@@ -144,10 +159,13 @@ class FPRMAttention(nn.Module):
         value = qkv[:, :, 2 * num_heads :]
 
         scale = 1.0 / (math.sqrt(head_dim) * cfg.softmax_temp)
-        logits = jnp.einsum('bqhd,bkhd->bhqk', query, key) * scale
+        logits = (jnp.einsum('bqhd,bkhd->bhqk', query, key) * scale).astype(jnp.float32)
         mask = token_mask[:, None, None, :] if attn_mask is None else (token_mask[:, None, None, :] & attn_mask[:, None])
+        if cfg.ssmax:
+            ssmax_s = self.param('ssmax_s', nn.initializers.constant(SSMAX_INIT), (num_heads,))
+            logits = logits * ssmax_scale(ssmax_s, mask)
         logits = jnp.where(mask, logits, -jnp.inf)
-        probs = jax.nn.softmax(logits.astype(jnp.float32), axis=-1).astype(cdt)
+        probs = jax.nn.softmax(logits, axis=-1).astype(cdt)
         out = jnp.einsum('bhqk,bkhd->bqhd', probs, value)
         if cfg.xsa:
             out = exclusive_self_attention(out, value)

@@ -104,6 +104,7 @@ from models.fprm import (
     make_latent_init,
     rms_norm,
     mlp_activation,
+    ssmax_scale,
 )
 from models import stable_softmax
 from models.fprm_thinker import FPRMThinkerActorValue, tokenize
@@ -194,9 +195,11 @@ def mem_core(params, z, x, mem_k, mem_v, mem_valid, grid_shape, num_cells, cfg: 
         # keys [current tokens, memory]: current tokens follow token_valid, memory slots follow mem_valid
         all_k = jnp.concatenate([k, mem_k[i]], axis=1)
         all_v = jnp.concatenate([v, mem_v[i]], axis=1)
-        logits = jnp.einsum('bqhd,bkhd->bhqk', q, all_k) * scale
+        logits = (jnp.einsum('bqhd,bkhd->bhqk', q, all_k) * scale).astype(jnp.float32)
+        if cfg.ssmax:
+            logits = logits * ssmax_scale(p['self_attn']['ssmax_s'], key_mask)
         logits = jnp.where(key_mask, logits, -jnp.inf)
-        probs = jax.nn.softmax(logits.astype(jnp.float32), axis=-1).astype(h.dtype)
+        probs = jax.nn.softmax(logits, axis=-1).astype(h.dtype)
         out = jnp.einsum('bhqk,bkhd->bqhd', probs, all_v)
         if cfg.xsa:  # the projection uses each current token's own value, not the memory's
             out = exclusive_self_attention(out, v)
@@ -292,6 +295,7 @@ class FPRMMemHaltActorValue(nn.Module):
     has_cell_mask: bool = False    # tokenizer='cell', obs_channels>0: last channel is valid_mask (0 = masked padding)
     remat: bool = True             # rematerialize each pass in the backward pass
     thought_norm: bool = False     # rms_norm each thought output before adding the modal embedding
+    null_mem_token: bool = False   # static <NULL> KV slot at memory index 0 (learned k_null, fixed v_null = 0), valid from pass 0
     tokenizer: str = 'cell'        # see FPRMThinkerActorValue
     tokenizer_conv_features: int = 64
 
@@ -319,6 +323,13 @@ class FPRMMemHaltActorValue(nn.Module):
         self.bot = self.param('bot', nn.initializers.normal(stddev=0.02), (1, H))
         self.latent_embed = self.param('latent_embed', nn.initializers.normal(stddev=0.02), (1, H))
         self.sep = self.param('sep', nn.initializers.normal(stddev=0.02), (1, H))
+        if self.null_mem_token:
+            hd = H // self.config.num_heads
+            self.null_k = self.param(
+                'null_k',
+                nn.initializers.normal(stddev=0.02),
+                (self.config.num_layers, self.config.num_heads, hd),
+            )
         if self.cell_pos_embed:
             assert self.tokenizer == 'cell', 'cell_pos_embed needs tokenizer=cell'
             self.cell_pos = self.param('cell_pos_embed', nn.initializers.normal(stddev=0.02), (self.m * self.n, H))
@@ -353,7 +364,7 @@ class FPRMMemHaltActorValue(nn.Module):
         B = x_flat.shape[0]
         H = cfg.d_model
         T = self.max_think_iters
-        S = max(T - 1, 1)
+        S = T if self.null_mem_token else max(T - 1, 1)
         sigmoid_head = self.halting and self.halt_criterion in ('sigmoid', 'kl_sigmoid', 'l2_sigmoid')
         latent_thresh_head = self.halting and self.halt_criterion in ('kl_sigmoid', 'l2_sigmoid')
 
@@ -401,7 +412,15 @@ class FPRMMemHaltActorValue(nn.Module):
         bot = jnp.broadcast_to(self.bot, (B, H))
         z0_thought = jnp.broadcast_to(z0[None, None], (B, 1, H))
         kv_shape = (cfg.num_layers, B, S, cfg.num_heads, H // cfg.num_heads)
-        memory = (jnp.zeros(kv_shape, cfg.compute_dtype), jnp.zeros(kv_shape, cfg.compute_dtype))
+        mem_k0 = jnp.zeros(kv_shape, cfg.compute_dtype)
+        mem_v0 = jnp.zeros(kv_shape, cfg.compute_dtype)
+        if self.null_mem_token:
+            null_k = jnp.broadcast_to(
+                self.null_k[:, None].astype(cfg.compute_dtype),
+                (cfg.num_layers, B, cfg.num_heads, H // cfg.num_heads),
+            )
+            mem_k0 = mem_k0.at[:, :, 0].set(null_k)
+        memory = (mem_k0, mem_v0)
         z_init = jnp.broadcast_to(z0[None, None], (B, P + 1 + act_in.shape[1], H))
         token_init = jnp.zeros((B, H), cells.dtype)
         logits_init = jnp.zeros((B, self.output_dim_1), cells.dtype)
@@ -420,9 +439,10 @@ class FPRMMemHaltActorValue(nn.Module):
             thought = jnp.where(i == 0, bot, fed_back + self.latent_embed)
             z_in = jnp.concatenate([z, z0_thought], axis=1)
             x_in = jnp.concatenate([cells, sep_in, act_in, thought[:, None]], axis=1)
-            h, thought_kv = mem_core(core_p, z_in, x_in, mem_k, mem_v, jnp.arange(S) < i, grid_shape, P, cfg,
+            valid_slots = (jnp.arange(S) <= i) if self.null_mem_token else (jnp.arange(S) < i)
+            h, thought_kv = mem_core(core_p, z_in, x_in, mem_k, mem_v, valid_slots, grid_shape, P, cfg,
                                      rope=self.cell_rope, cell_mask=cell_mask)
-            write = jnp.arange(S) == i
+            write = jnp.arange(S) == (i + 1 if self.null_mem_token else i)
             mem_k = jnp.where(write[None, None, :, None, None], jnp.stack([k for k, _ in thought_kv])[:, :, None], mem_k)
             mem_v = jnp.where(write[None, None, :, None, None], jnp.stack([v for _, v in thought_kv])[:, :, None], mem_v)
 
