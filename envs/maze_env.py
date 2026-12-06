@@ -81,10 +81,9 @@ class MazeEnv:
         self.eval_bank = eval_bank if eval_bank is not None else load_bank(self.m, config.eval_split)
         if self.size_zipf_s >= 0.0:
             self._train_size_logits = _zipf_logits(self.train_bank['size_slice_start'].shape[0], self.size_zipf_s)
-            self._eval_size_logits = _zipf_logits(self.eval_bank['size_slice_start'].shape[0], self.size_zipf_s)
         else:
             self._train_size_logits = None
-            self._eval_size_logits = None
+        self._eval_size_logits = None
 
     @property
     def action_size(self): return 4
@@ -159,7 +158,7 @@ class MazeEnv:
         return self._reset_from_bank(rng, self.train_bank, by_length=True, size_logits=self._train_size_logits)
 
     def eval_reset(self, rng: jax.Array) -> State:
-        return self._reset_from_bank(rng, self.eval_bank, by_length=False, size_logits=self._eval_size_logits)
+        return self._reset_from_bank(rng, self.eval_bank, by_length=True, size_logits=self._eval_size_logits)
 
     def step(self, state: State, action: jax.Array) -> State:
         d = state.data
