@@ -61,7 +61,7 @@ class Args:
     save_checkpoint: bool = True
 
     # environment
-    env_id: str = 'sokoban-unfiltered_train-unfiltered_valid'  # sokoban-<train>-<eval> | rushhour-<train>-<eval> | lightsout-<m>x<n> | minatar-<game> | slidingpuzzle-<N>x<N>[-<train>-<eval>] | maze-<N>x<N>[-<train>-<eval>]
+    env_id: str = 'sokoban-unfiltered_train-unfiltered_valid'  # sokoban-<train>-<eval> | rushhour-<train>-<eval> | lightsout-<m>x<n> | minatar-<game> | slidingpuzzle-<N>x<N>[-<train>-<eval>] | maze-<N>x<N>[-<train>-<eval>] | (stack|queue)-(window|full)-<train_len>-<eval_len>
     num_envs: int = 2048
     num_eval_envs: int = 128
     sokoban_max_train_levels: int = 0     # sokoban-*: cap on training levels (0 = whole split)
@@ -87,6 +87,9 @@ class Args:
     maze_optimal_horizon: bool = False            # maze-*: an unsolved episode terminates (reward 0) after the maze's optimal length
     maze_max_mistakes: int = -1                   # maze-*: >= 0 terminates unsolved episodes after opt + 2 * this steps
     maze_size_zipf_s: float = -1.0                 # maze-*: >= 0 Zipfian exponent over sorted maze sizes (P(rank r) ~ r^-s); < 0 legacy sampling
+    tape_episode_length: int = 0                  # (stack|queue)-*: steps per training episode; 0 = 2 * train_len
+    tape_eval_episode_length: int = 0             # (stack|queue)-*: steps per evaluation episode; 0 = 2 * eval_len
+    tape_step_penalty: float = 0.0                # (stack|queue)-*: reward -this per step (0 = sparse solve reward only)
 
     # algorithm
     num_timesteps: int = 50000000

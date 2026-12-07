@@ -18,7 +18,7 @@ class State:
 
 def make_env(args):
     """Build the environment class and config from an env id
-    (sokoban-<train>-<eval> | rushhour-<train>-<eval> | lightsout-<m>x<n> | minatar-<game> | slidingpuzzle-<N>x<N>[-<train>-<eval>] | maze-<N>x<N>[-<train>-<eval>])."""
+    (sokoban-<train>-<eval> | rushhour-<train>-<eval> | lightsout-<m>x<n> | minatar-<game> | slidingpuzzle-<N>x<N>[-<train>-<eval>] | maze-<N>x<N>[-<train>-<eval>] | (stack|queue)-(window|full)-<train_len>-<eval_len>)."""
     sok = re.fullmatch(r"sokoban-([a-z_]+)-([a-z_]+)", args.env_id)  # sokoban-<train_split>-<eval_split>
     if sok is not None:
         from envs.sokoban_env import SokobanEnv, default_config as sokoban_config
@@ -98,6 +98,22 @@ def make_env(args):
             config.episode_length = max(config.episode_length, bank_max_opt(config.grid_size, config.train_split) + 2 * config.max_mistakes)
             config.eval_episode_length = max(config.eval_episode_length, bank_max_opt(config.grid_size, config.eval_split) + 2 * config.max_mistakes)
         return MazeEnv, config
+    # (stack|queue)-(window|full)-<train_len>-<eval_len>
+    tp = re.fullmatch(r"(stack|queue)-(window|full)-(\d+)-(\d+)", args.env_id)
+    if tp is not None:
+        env_kind, obs_mode, train_len, eval_len = tp.group(1), tp.group(2), int(tp.group(3)), int(tp.group(4))
+        if env_kind == 'stack':
+            from envs.stack_env import StackEnv as TapeEnvCls, default_config as tape_config
+        else:
+            from envs.queue_env import QueueEnv as TapeEnvCls, default_config as tape_config
+        config = tape_config()
+        config.obs_mode = obs_mode
+        config.train_len = train_len
+        config.eval_len = eval_len
+        config.episode_length = getattr(args, 'tape_episode_length', 0) or (2 * train_len)
+        config.eval_episode_length = getattr(args, 'tape_eval_episode_length', 0) or (2 * eval_len)
+        config.step_penalty = getattr(args, 'tape_step_penalty', 0.0)
+        return TapeEnvCls, config
     raise ValueError(f"Environment {args.env_id} not supported (expected sokoban-<train>-<eval>, "
                      f"rushhour-<train>-<eval>, lightsout-<m>x<n>, minatar-<game>, slidingpuzzle-<N>x<N>[-<train>-<eval>], "
-                     f"or maze-<N>x<N>[-<train>-<eval>])")
+                     f"maze-<N>x<N>[-<train>-<eval>], or (stack|queue)-(window|full)-<train_len>-<eval_len>)")
