@@ -176,6 +176,9 @@ class Args:
                                           # 'sql' = Soft Q-Learning using Q(h_n) / halt_soft_tau directly as halting logits (no separate halt_linear head)
     halt_soft_tau: float = 1e-3           # halt_objective in ('sac', 'sql'): entropy temperature of the halting decisions only
     halt_q_center: bool = False           # halt_objective in ('sac', 'sql'): center thinking Q(h_n, k) by state value baseline V(s) (exact shifted Bellman targets)
+    halt_q_disc_center: bool = False      # halt_objective in ('sac', 'sql'): predict pass-1-discounted advantage Q_bar(h_n, k) = d^(n-1) Q(h_n, k) - V(s) (zero-mean at all passes; removes sunk-cost ramp)
+    halt_double_q: bool = False           # halt_objective in ('sac', 'sql'): clipped Double-Q (two disjoint-half-batch Q heads, min(Q1, Q2) for targets & policy)
+    halt_residual_grad: bool = False      # halt_objective in ('sac', 'sql'): omit stop_gradient on bootstrapped W_(n+1) in q_cont_loss (Bellman residual gradient)
     halt_clip: str = 'joint'              # halt_objective='pg': PPO clip of one ratio over log p(path) + log pi_c(a|s) ('joint'),
                                           # or of pi_c(a|s) apart from p(path) as a whole ('path') or from each decision ('each')
     halt_prior_coef: float = 0.0          # 'sigmoid' halting: weight of KL(p_n || q) at every decision pass, decayed linearly
@@ -256,45 +259,78 @@ def halt_signal_diag(x, gain, mask, head_logit, prefix, n_bins=5, newton_iters=2
     return {f'halt_diag/{prefix}_{k}': jax.lax.stop_gradient(v) for k, v in out.items()}
 
 
-def sac_halt_losses(q_t, lp_t, G, c, d, tau, min_iters, baseline=None, sql=False):
+def sac_halt_losses(q_t, lp_t, G, c, d, tau, min_iters, baseline=None, sql=False, q_t2=None, residual_grad=False, disc_center=False):
     """Discrete SAC / Soft Q-Learning on the thinking MDP using only executed passes 1..c (zero lookahead, zero IS, no max_c).
 
     q_t: [T, B, 2] predicted (Q(h_n, halt), Q(h_n, continue)) for pass n = 1..T.
     lp_t: [T, B, 2] halting log-probs (log h_n, log(1 - h_n)).
     G: [B] return target (already carrying d^(c - 1)); c: [B] int32 sampled think time in 1..T.
-    baseline: optional [B] state-only V(s) baseline. When given, q_t predicts centered advantages
-      Q_tilde(h_n, k) = Q(h_n, k) - V(s) with exact shifted Bellman targets:
+    baseline: optional [B] state-only V(s) baseline. When given (and disc_center=False), q_t predicts
+      centered advantages Q_tilde(h_n, k) = Q(h_n, k) - V(s) with exact shifted Bellman targets:
         halt target:     G * d^(1 - c) - V(s)
         continue target: d * W_tilde_(n+1) - (1 - d) * V(s)
-    sql: when True (Soft Q-Learning, policy is softmax(q_t / tau)), uses the exact closed-form
-      W_m = tau * logsumexp(Q_m / tau) and returns pi_loss = 0.0.
+    disc_center: when True, q_t predicts pass-1-discounted advantages Q_bar(h_n, k) = d^(n - 1) Q(h_n, k) - V(s)
+      with exact zero-mean targets (eliminating the sunk-cost ramp):
+        halt target:     G - V(s)
+        continue target: W_bar_(n+1), with per-pass temperature tau_n = d^(n - 1) * tau.
+    sql: when True (Soft Q-Learning, policy is softmax(q_t / tau_n)), uses the exact closed-form
+      W_m = tau_m * logsumexp(Q_m / tau_m) and returns pi_loss = 0.0.
+    q_t2: optional second [T, B, 2] Q head for Clipped Double-Q; heads train on disjoint batch halves and
+      targets / actor use min(q_t, q_t2).
+    residual_grad: when True, do not stop_gradient on the bootstrapped Q values in W_(n+1) for q_cont_loss.
     Returns (pi_loss, q_loss, metrics).
     """
-    T = q_t.shape[0]
+    T, B = q_t.shape[0], q_t.shape[1]
     n = jnp.arange(1, T + 1)[:, None]  # [T, 1]
+    d_pow = d ** (n - 1.0)  # [T, 1]: d^(n - 1)
+    tau_n = tau * d_pow if disc_center else jnp.full((T, 1), tau, dtype=q_t.dtype)  # [T, 1]
     c_i = c.astype(jnp.int32)
     b = jnp.zeros_like(G) if baseline is None else jax.lax.stop_gradient(baseline)  # [B]
+    q_src = jnp.minimum(q_t, q_t2) if q_t2 is not None else q_t
 
-    # 1. Halt Q-target at the executed halting pass n = c: undiscounted return G * d^(1 - c) - V(s).
-    G_undisc = jax.lax.stop_gradient(G * d ** (1.0 - c_i.astype(jnp.float32)) - b)  # [B]
-    q_halt_c = jnp.take_along_axis(q_t[..., 0], (c_i - 1)[None], axis=0)[0]  # [B]
-    q_halt_loss = 0.5 * jnp.mean((q_halt_c - G_undisc) ** 2)
+    # 1. Halt Q-target at the executed halting pass n = c.
+    if disc_center:
+        G_target = jax.lax.stop_gradient(G - b)  # [B]: zero-mean at every c
+    else:
+        G_target = jax.lax.stop_gradient(G * d ** (1.0 - c_i.astype(jnp.float32)) - b)  # [B]
 
-    # 2. Continue Q-target at executed continue passes min_iters <= n < c: d * W_(n+1) - (1 - d) * V(s).
-    #    At n + 1 == T (forced-halt cap), W_T = Q(h_T, halt); otherwise W_m = sum_k p_m(k) (Q_m(k) - tau log p_m(k)).
-    q_sg = jax.lax.stop_gradient(q_t)
+    # 2. Continue Q-target at executed continue passes min_iters <= n < c.
+    #    At n + 1 == T (forced-halt cap), W_T = Q(h_T, halt); otherwise W_m = sum_k p_m(k) (Q_m(k) - tau_m log p_m(k)).
+    q_sg = jax.lax.stop_gradient(q_src)
+    q_boot = q_src if residual_grad else q_sg
     if sql:
-        W_soft = tau * jax.nn.logsumexp(q_sg / tau, axis=-1)
+        W_soft = tau_n * jax.nn.logsumexp(q_boot / tau_n[..., None], axis=-1)
     else:
         p_sg = jax.lax.stop_gradient(jnp.exp(lp_t))
         lp_sg = jax.lax.stop_gradient(lp_t)
-        W_soft = jnp.sum(p_sg * (q_sg - tau * lp_sg), axis=-1)
-    W = jnp.where(n == T, q_sg[..., 0], W_soft)  # [T, B]
+        W_soft = jnp.sum(p_sg * (q_boot - tau_n[..., None] * lp_sg), axis=-1)
+    W = jnp.where(n == T, q_boot[..., 0], W_soft)  # [T, B]
     W_next = jnp.concatenate([W[1:], W[-1:]], axis=0)  # row n - 1 holds W_(n+1)
     cont_mask = (n >= min_iters) & (n < c_i[None])  # [T, B]: passes where we actually continued (so n + 1 <= c)
-    cont_target = jax.lax.stop_gradient(d * W_next - (1.0 - d) * b[None])
-    q_cont_err = (q_t[..., 1] - cont_target) ** 2
-    q_cont_loss = 0.5 * jnp.sum(jnp.where(cont_mask, q_cont_err, 0.0)) / jnp.maximum(jnp.sum(cont_mask), 1.0)
+    cont_target = W_next if disc_center else (d * W_next - (1.0 - d) * b[None])
+    if not residual_grad:
+        cont_target = jax.lax.stop_gradient(cont_target)
+
+    if q_t2 is None:
+        q_halt_c = jnp.take_along_axis(q_t[..., 0], (c_i - 1)[None], axis=0)[0]  # [B]
+        q_halt_loss = 0.5 * jnp.mean((q_halt_c - G_target) ** 2)
+        q_cont_err = (q_t[..., 1] - cont_target) ** 2
+        q_cont_loss = 0.5 * jnp.sum(jnp.where(cont_mask, q_cont_err, 0.0)) / jnp.maximum(jnp.sum(cont_mask), 1.0)
+    else:
+        m1 = (jnp.arange(B) % 2 == 0) | (B == 1)  # [B]
+        m2 = (jnp.arange(B) % 2 == 1) | (B == 1)  # [B]
+        q1_halt_c = jnp.take_along_axis(q_t[..., 0], (c_i - 1)[None], axis=0)[0]
+        q2_halt_c = jnp.take_along_axis(q_t2[..., 0], (c_i - 1)[None], axis=0)[0]
+        q_halt_c = jnp.minimum(q1_halt_c, q2_halt_c)
+        q1_halt_loss = 0.5 * jnp.sum(jnp.where(m1, (q1_halt_c - G_target) ** 2, 0.0)) / jnp.maximum(jnp.sum(m1), 1.0)
+        q2_halt_loss = 0.5 * jnp.sum(jnp.where(m2, (q2_halt_c - G_target) ** 2, 0.0)) / jnp.maximum(jnp.sum(m2), 1.0)
+        q_halt_loss = 0.5 * (q1_halt_loss + q2_halt_loss)
+
+        cm1 = cont_mask & m1[None]
+        cm2 = cont_mask & m2[None]
+        q1_cont_loss = 0.5 * jnp.sum(jnp.where(cm1, (q_t[..., 1] - cont_target) ** 2, 0.0)) / jnp.maximum(jnp.sum(cm1), 1.0)
+        q2_cont_loss = 0.5 * jnp.sum(jnp.where(cm2, (q_t2[..., 1] - cont_target) ** 2, 0.0)) / jnp.maximum(jnp.sum(cm2), 1.0)
+        q_cont_loss = 0.5 * (q1_cont_loss + q2_cont_loss)
     q_loss = q_halt_loss + q_cont_loss
 
     # 3. Discrete SAC policy update on executed decision passes min_iters <= n <= c (n < T).
@@ -302,7 +338,10 @@ def sac_halt_losses(q_t, lp_t, G, c, d, tau, min_iters, baseline=None, sql=False
     if sql:
         pi_loss = jnp.zeros((), dtype=q_loss.dtype)
     else:
-        per_pass = d ** (n - 1.0) * jnp.sum(jnp.exp(lp_t) * (tau * lp_t - q_sg), axis=-1)
+        if disc_center:
+            per_pass = jnp.sum(jnp.exp(lp_t) * (tau_n[..., None] * lp_t - q_sg), axis=-1)
+        else:
+            per_pass = d_pow * jnp.sum(jnp.exp(lp_t) * (tau * lp_t - q_sg), axis=-1)
         pi_loss = jnp.sum(jnp.where(dec_mask, per_pass, 0.0)) / c.shape[0]
 
     n_dec = jnp.maximum(jnp.sum(dec_mask), 1.0)
@@ -314,6 +353,8 @@ def sac_halt_losses(q_t, lp_t, G, c, d, tau, min_iters, baseline=None, sql=False
         'halt_soft_continue_gain': jnp.sum(jnp.where(dec_mask, q_sg[..., 1] - q_sg[..., 0], 0.0)) / n_dec,
         'halt_q_halt_mean': jnp.mean(q_halt_c),
     }
+    if q_t2 is not None:
+        metrics['halt_q_diff'] = jax.lax.stop_gradient(jnp.mean(jnp.abs(q_t - q_t2)))
     return pi_loss, q_loss, metrics
 
 
@@ -446,7 +487,7 @@ def make_inference_fn(actor_critic_network, stochastic_halt: bool = False):
     return make_policy
 
 
-HALT_PARAMS = ('halt_linear', 'halt_q_linear')  # the halting head's (and thinking critic's) param groups
+HALT_PARAMS = ('halt_linear', 'halt_q_linear', 'halt_q_linear_2')  # the halting head's (and thinking critic's) param groups
 
 
 def muon_labels(params):
@@ -596,7 +637,9 @@ def main(args: Args):
             halt_criterion=args.halt_criterion,
             halt_q_head=stochastic_halt and args.halt_objective in ('sac', 'sql'),
             halt_q_policy=stochastic_halt and args.halt_objective == 'sql',
+            halt_double_q=stochastic_halt and args.halt_objective in ('sac', 'sql') and args.halt_double_q,
             halt_soft_tau=args.halt_soft_tau,
+            halt_q_tau_discount=args.discount_compute if (stochastic_halt and args.halt_objective == 'sql' and args.halt_q_disc_center) else 1.0,
             halt_threshold=args.halt_threshold,
             halt_thresh_alpha=args.halt_thresh_alpha,
             halt_thresh_mod_max=args.halt_thresh_mod_max,
@@ -818,10 +861,14 @@ def main(args: Args):
             c = data.extras['policy_extras']['compute_time'].astype(jnp.int32)
             lp_t = inter['intermediates']['halt_step_log_probs'][0]  # [T, B, 2]
             q_t = inter['intermediates']['halt_q_t'][0]              # [T, B, 2]
+            q_t2 = inter['intermediates']['halt_q_t2'][0] if args.halt_double_q else None
             pi_loss, q_loss, sac_metrics = sac_halt_losses(
                 q_t, lp_t, value_targets, c, args.discount_compute, args.halt_soft_tau, args.min_think_iters,
-                baseline=data.value if args.halt_q_center else None,
+                baseline=data.value if (args.halt_q_center or args.halt_q_disc_center) else None,
                 sql=(args.halt_objective == 'sql'),
+                q_t2=q_t2,
+                residual_grad=args.halt_residual_grad,
+                disc_center=args.halt_q_disc_center,
             )
             halt_loss = pi_loss + q_loss
             halt_metrics.update(sac_metrics)
