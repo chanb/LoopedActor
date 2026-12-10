@@ -589,7 +589,9 @@ class FPRMMemHaltActorValue(nn.Module):
         elif halt_key is not None:
             c = sample_c(lp_t, min_iters, halt_key)
         else:
-            c = (jnp.argmax(lp_c, axis=0) + 1).astype(jnp.int32)
+            # Causal greedy halting: first decision pass where halt beats continue (argmax_{a} p(a | h_n)), else T.
+            n, dec = _decision_passes(T, min_iters)
+            c = jnp.min(jnp.where(dec & (lp_t[..., 0] >= lp_t[..., 1]), n, T), axis=0).astype(jnp.int32)
         halt_decision_log_probs = decision_log_probs(lp_t, c, min_iters, self.halt_sg_survival)
         p_c = jnp.exp(lp_c)
         self.sow('intermediates', 'halt_path', decision_mask(c, T, min_iters).reshape(batch_shape + (T,)))

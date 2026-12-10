@@ -193,3 +193,69 @@ def test_sql_halt_q_policy_and_losses():
     assert np.linalg.norm(np.asarray(grads['params']['halt_q_linear']['bias'])) > 0.0
     core_grad_norm = sum(float(jnp.linalg.norm(v)) for v in jax.tree_util.tree_leaves(grads['params']['core']))
     assert core_grad_norm == 0.0
+
+
+def test_sql_bellman_tau_decoupled_and_hard_max():
+    T, B = 5, 2
+    d, tau_policy, min_iters = 0.995, 0.05, 1
+    q_t = jnp.array([
+        [[0.20, 0.50], [0.10, 0.40]],
+        [[0.35, 0.60], [0.25, 0.55]],
+        [[0.70, 0.45], [0.40, 0.65]],
+        [[0.80, 0.75], [0.60, 0.80]],
+        [[0.85, 0.10], [0.90, 0.10]],
+    ], dtype=jnp.float32)
+    lp_t = jax.nn.log_softmax(q_t / tau_policy, axis=-1)
+    G = jnp.array([0.8, 0.95], dtype=jnp.float32)
+    V = jnp.array([0.65, 0.72], dtype=jnp.float32)
+    c = jnp.array([3, 5], dtype=jnp.int32)
+
+    # bellman_tau=None matches bellman_tau=tau_policy
+    _, q_default, _ = sac_halt_losses(q_t, lp_t, G, c, d, tau_policy, min_iters, baseline=V, sql=True)
+    _, q_same, _ = sac_halt_losses(q_t, lp_t, G, c, d, tau_policy, min_iters, baseline=V, sql=True, bellman_tau=tau_policy)
+    np.testing.assert_allclose(float(q_default), float(q_same), atol=1e-6)
+
+    # bellman_tau=0.0 matches hard-max hand calculation (and approaches small bellman_tau)
+    pi_hard, q_hard, m_hard = sac_halt_losses(q_t, lp_t, G, c, d, tau_policy, min_iters, baseline=V, sql=True, bellman_tau=0.0)
+    _, q_tiny, _ = sac_halt_losses(q_t, lp_t, G, c, d, tau_policy, min_iters, baseline=V, sql=True, bellman_tau=1e-5)
+    assert float(pi_hard) == 0.0
+    np.testing.assert_allclose(float(q_hard), float(q_tiny), atol=1e-5)
+
+    # Hand-check continue target with hard max (cap row T uses Q_halt, not max)
+    W_hard = jnp.where(jnp.arange(1, T + 1)[:, None] == T, q_t[..., 0], jnp.max(q_t, axis=-1))
+    W_next = jnp.concatenate([W_hard[1:], W_hard[-1:]], axis=0)
+    cont_target = d * W_next - (1.0 - d) * V[None]
+    cont_mask = (jnp.arange(1, T + 1)[:, None] >= min_iters) & (jnp.arange(1, T + 1)[:, None] < c[None])
+    expected_cont = 0.5 * jnp.sum(jnp.where(cont_mask, (q_t[..., 1] - cont_target) ** 2, 0.0)) / jnp.sum(cont_mask)
+    np.testing.assert_allclose(float(m_hard['halt_q_cont_loss']), float(expected_cont), atol=1e-6)
+
+
+def test_deterministic_eval_is_causal_per_pass_greedy():
+    # Construct head_t where p(c) mode differs from first pass with h_n >= 0.5:
+    # pass 1: h_1 = 0.45 (< 0.5 -> continue), pass 2: h_2 = 0.60 (>= 0.5 -> halt),
+    # pass 3..4: h_3 = 0.10.
+    # Notice p(c=1) = 0.45 > p(c=2) = 0.55 * 0.60 = 0.33, so argmax p(c) would pick c=1,
+    # whereas causal per-pass argmax_a p(a | h_n) picks c=2!
+    net = FPRMMemHaltActorValue(
+        m=3, n=3,
+        config=FPRMConfig(d_model=16, num_heads=2, num_layers=1, mlp_round_to=16),
+        max_think_iters=4, min_think_iters=1, halting=True, halt_criterion='sigmoid',
+        value_iters=1, output_dim_1=4, obs_channels=4,
+        action_head='readout', cell_pos_embed=True, has_cell_mask=True,
+    )
+    # Test _halt directly with crafted head_t [T=4, B=2, 2]:
+    # b=0: pass 1 logit < 0 (h=0.45), pass 2 logit > 0 (h=0.60) -> causal greedy = 2
+    # b=1: all passes logit < 0 -> causal greedy = 4 (cap)
+    head_t = jnp.array([
+        [[-0.2, 0.0], [-0.5, 0.0]],
+        [[+0.4, 0.0], [-0.5, 0.0]],
+        [[-2.0, 0.0], [-0.5, 0.0]],
+        [[-2.0, 0.0], [-0.5, 0.0]],
+    ], dtype=jnp.float32)
+    sig_next = jnp.ones((4, 2), dtype=jnp.float32)
+    params = net.init(jax.random.PRNGKey(0), x=jnp.ones((2, 3 * 3 * 4), dtype=jnp.float32))
+    (c, _), _ = net.apply(
+        params, head_t, sig_next, None, None, 2, 4, (2,),
+        method=FPRMMemHaltActorValue._halt, mutable=['intermediates'],
+    )
+    np.testing.assert_array_equal(np.asarray(c), np.array([2, 4], dtype=np.int32))

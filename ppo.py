@@ -174,7 +174,8 @@ class Args:
     halt_objective: str = 'pg'            # 'sigmoid' halting: 'pg' = log p(c|s) inside PPO's ratio;
                                           # 'sac' = discrete SAC on the thinking MDP with a learned 2-output Q(h_n) critic (passes 1..c only, no IS);
                                           # 'sql' = Soft Q-Learning using Q(h_n) / halt_soft_tau directly as halting logits (no separate halt_linear head)
-    halt_soft_tau: float = 1e-3           # halt_objective in ('sac', 'sql'): entropy temperature of the halting decisions only
+    halt_soft_tau: float = 1e-3           # halt_objective in ('sac', 'sql'): policy/exploration temperature of the halting decisions
+    halt_bellman_tau: Optional[float] = None  # halt_objective='sql': Bellman backup temperature in W_(n+1) (None = halt_soft_tau; 0.0 = hard max)
     halt_q_center: bool = False           # halt_objective in ('sac', 'sql'): center thinking Q(h_n, k) by state value baseline V(s) (exact shifted Bellman targets)
     halt_q_disc_center: bool = False      # halt_objective in ('sac', 'sql'): predict pass-1-discounted advantage Q_bar(h_n, k) = d^(n-1) Q(h_n, k) - V(s) (zero-mean at all passes; removes sunk-cost ramp)
     halt_double_q: bool = False           # halt_objective in ('sac', 'sql'): clipped Double-Q (two disjoint-half-batch Q heads, min(Q1, Q2) for targets & policy)
@@ -259,7 +260,7 @@ def halt_signal_diag(x, gain, mask, head_logit, prefix, n_bins=5, newton_iters=2
     return {f'halt_diag/{prefix}_{k}': jax.lax.stop_gradient(v) for k, v in out.items()}
 
 
-def sac_halt_losses(q_t, lp_t, G, c, d, tau, min_iters, baseline=None, sql=False, q_t2=None, residual_grad=False, disc_center=False):
+def sac_halt_losses(q_t, lp_t, G, c, d, tau, min_iters, baseline=None, sql=False, q_t2=None, residual_grad=False, disc_center=False, bellman_tau=None):
     """Discrete SAC / Soft Q-Learning on the thinking MDP using only executed passes 1..c (zero lookahead, zero IS, no max_c).
 
     q_t: [T, B, 2] predicted (Q(h_n, halt), Q(h_n, continue)) for pass n = 1..T.
@@ -274,7 +275,8 @@ def sac_halt_losses(q_t, lp_t, G, c, d, tau, min_iters, baseline=None, sql=False
         halt target:     G - V(s)
         continue target: W_bar_(n+1), with per-pass temperature tau_n = d^(n - 1) * tau.
     sql: when True (Soft Q-Learning, policy is softmax(q_t / tau_n)), uses the exact closed-form
-      W_m = tau_m * logsumexp(Q_m / tau_m) and returns pi_loss = 0.0.
+      W_m = tau_b_m * logsumexp(Q_m / tau_b_m) (or max_k Q_m(k) when bellman_tau == 0) and returns pi_loss = 0.0.
+    bellman_tau: optional Bellman backup temperature for sql=True (defaults to tau; 0.0 = hard max).
     q_t2: optional second [T, B, 2] Q head for Clipped Double-Q; heads train on disjoint batch halves and
       targets / actor use min(q_t, q_t2).
     residual_grad: when True, do not stop_gradient on the bootstrapped Q values in W_(n+1) for q_cont_loss.
@@ -299,7 +301,12 @@ def sac_halt_losses(q_t, lp_t, G, c, d, tau, min_iters, baseline=None, sql=False
     q_sg = jax.lax.stop_gradient(q_src)
     q_boot = q_src if residual_grad else q_sg
     if sql:
-        W_soft = tau_n * jax.nn.logsumexp(q_boot / tau_n[..., None], axis=-1)
+        b_tau = tau if bellman_tau is None else bellman_tau
+        if b_tau == 0.0:
+            W_soft = jnp.max(q_boot, axis=-1)
+        else:
+            b_tau_n = b_tau * d_pow if disc_center else jnp.full((T, 1), b_tau, dtype=q_t.dtype)
+            W_soft = b_tau_n * jax.nn.logsumexp(q_boot / b_tau_n[..., None], axis=-1)
     else:
         p_sg = jax.lax.stop_gradient(jnp.exp(lp_t))
         lp_sg = jax.lax.stop_gradient(lp_t)
@@ -442,7 +449,7 @@ def make_inference_fn(actor_critic_network, stochastic_halt: bool = False):
     """Creates params and inference function for the PPO agent.
 
     stochastic_halt: the network samples its think time c (act_iters=C:v, halt_criterion=sigmoid); the stored log_prob is the joint
-    log p(c|s) + log pi_c(a|s), and compute_time = c is replayed in the loss. Deterministic: c = argmax p(c|s).
+    log p(c|s) + log pi_c(a|s), and compute_time = c is replayed in the loss. Deterministic: first pass with p(halt|h_n) >= p(continue|h_n).
     """
     def make_policy(params, deterministic: bool = False):
 
@@ -610,6 +617,8 @@ def main(args: Args):
     assert args.halt_objective in ('pg', 'sac', 'sql'), f"halt_objective must be 'pg', 'sac', or 'sql', got {args.halt_objective!r}"
     assert args.halt_objective != 'sql' or (args.halt_prior_coef == 0.0 and args.halt_entropy_cost == 0.0), \
         "halt_objective='sql' derives logits directly from halt_q_linear; halt_prior_coef and halt_entropy_cost must be 0 to avoid biasing Q"
+    assert args.halt_bellman_tau is None or (args.halt_objective == 'sql' and args.halt_bellman_tau >= 0.0), \
+        f"halt_bellman_tau requires halt_objective='sql' and >= 0, got halt_objective={args.halt_objective!r}, halt_bellman_tau={args.halt_bellman_tau}"
     assert args.policy_param != 'mix' or (stochastic_halt and args.halt_objective == 'pg'), \
         "policy_param='mix' needs act_iters=C:v with halt_criterion=sigmoid and halt_objective='pg'"
 
@@ -869,6 +878,7 @@ def main(args: Args):
                 q_t2=q_t2,
                 residual_grad=args.halt_residual_grad,
                 disc_center=args.halt_q_disc_center,
+                bellman_tau=args.halt_bellman_tau,
             )
             halt_loss = pi_loss + q_loss
             halt_metrics.update(sac_metrics)
