@@ -259,3 +259,152 @@ def test_deterministic_eval_is_causal_per_pass_greedy():
         method=FPRMMemHaltActorValue._halt, mutable=['intermediates'],
     )
     np.testing.assert_array_equal(np.asarray(c), np.array([2, 4], dtype=np.int32))
+
+
+def test_sql_halt_q_mlp_single_and_double():
+    tau = 0.05
+    d_model = 16
+    x = jnp.ones((2, 3 * 3 * 4), dtype=jnp.float32)
+    G = jnp.array([1.0, 0.5], dtype=jnp.float32)
+    V = jnp.array([0.7, 0.4], dtype=jnp.float32)
+    c = jnp.array([2, 4], dtype=jnp.int32)
+
+    for double_q in (False, True):
+        net = FPRMMemHaltActorValue(
+            m=3, n=3,
+            config=FPRMConfig(d_model=d_model, num_heads=2, num_layers=1, mlp_round_to=16),
+            max_think_iters=4, min_think_iters=1, halting=True, halt_criterion='sigmoid',
+            halt_q_head=True, halt_q_policy=True, halt_double_q=double_q, halt_q_mlp=True,
+            halt_soft_tau=tau, value_iters=1, output_dim_1=4, obs_channels=4,
+            action_head='readout', cell_pos_embed=True, has_cell_mask=True,
+        )
+        params = net.init(jax.random.PRNGKey(0), x=x)
+        p = params['params']
+        assert 'halt_q_hidden' in p and 'halt_q_linear' in p
+        assert p['halt_q_hidden']['kernel'].shape == (d_model, d_model)
+        assert p['halt_q_linear']['kernel'].shape == (d_model, 2)
+        if double_q:
+            assert 'halt_q_hidden_2' in p and 'halt_q_linear_2' in p
+            assert p['halt_q_hidden_2']['kernel'].shape == (d_model, d_model)
+        else:
+            assert 'halt_q_hidden_2' not in p
+            # Zero-initialized output layer => q_t == 0 and halt_prob == 0.5 at init.
+            (_, _), inter0 = net.apply(params, x, None, mutable=['intermediates'], halt_steps=c)
+            np.testing.assert_allclose(np.asarray(inter0['intermediates']['halt_q_t'][0]), 0.0, atol=1e-7)
+            np.testing.assert_allclose(np.asarray(inter0['intermediates']['halt_prob'][0]), 0.5, atol=1e-6)
+
+        # Perturb output layer(s) so hidden layer also gets non-zero gradients on backward pass.
+        p_upd = {
+            **p,
+            'halt_q_linear': {
+                'kernel': jax.random.normal(jax.random.PRNGKey(1), (d_model, 2)) * 0.1,
+                'bias': jnp.array([0.02, -0.03], dtype=jnp.float32),
+            },
+        }
+        if double_q:
+            p_upd['halt_q_linear_2'] = {
+                'kernel': jax.random.normal(jax.random.PRNGKey(2), (d_model, 2)) * 0.1,
+                'bias': jnp.array([-0.01, 0.02], dtype=jnp.float32),
+            }
+        params_upd = {'params': p_upd}
+
+        (_, _), inter = net.apply(params_upd, x, None, mutable=['intermediates'], halt_steps=c)
+        q_t = inter['intermediates']['halt_q_t'][0]
+        q_pol = jnp.minimum(q_t, inter['intermediates']['halt_q_t2'][0]) if double_q else q_t
+        lp_t = inter['intermediates']['halt_step_log_probs'][0]
+        np.testing.assert_allclose(np.asarray(lp_t), np.asarray(jax.nn.log_softmax(q_pol / tau, axis=-1)), atol=1e-6)
+
+        def loss_fn(pr):
+            (_, _), it = net.apply(pr, x, None, mutable=['intermediates'], halt_steps=c)
+            q1 = it['intermediates']['halt_q_t'][0]
+            q2 = it['intermediates']['halt_q_t2'][0] if double_q else None
+            pi_l, q_l, _ = sac_halt_losses(
+                q1, it['intermediates']['halt_step_log_probs'][0],
+                G, c, 0.995, tau, 1, baseline=V, sql=True, q_t2=q2,
+            )
+            return pi_l + q_l
+
+        grads = jax.grad(loss_fn)(params_upd)['params']
+        for name in (('halt_q_hidden', 'halt_q_linear', 'halt_q_hidden_2', 'halt_q_linear_2') if double_q else ('halt_q_hidden', 'halt_q_linear')):
+            assert np.all(np.isfinite(np.asarray(grads[name]['kernel'])))
+            assert np.linalg.norm(np.asarray(grads[name]['kernel'])) > 0.0
+            assert np.linalg.norm(np.asarray(grads[name]['bias'])) > 0.0
+        core_grad_norm = sum(float(jnp.linalg.norm(v)) for v in jax.tree_util.tree_leaves(grads['core']))
+        assert core_grad_norm == 0.0
+
+
+def test_sql_halt_head_grad_and_scale():
+    tau = 0.05
+    d_model = 16
+    x = jnp.ones((2, 3 * 3 * 4), dtype=jnp.float32)
+    G = jnp.array([1.0, 0.5], dtype=jnp.float32)
+    V = jnp.array([0.7, 0.4], dtype=jnp.float32)
+    c = jnp.array([2, 4], dtype=jnp.int32)
+
+    for use_mlp in (False, True):
+        def make_net(head_grad, grad_scale=1.0):
+            return FPRMMemHaltActorValue(
+                m=3, n=3,
+                config=FPRMConfig(d_model=d_model, num_heads=2, num_layers=1, mlp_round_to=16),
+                max_think_iters=4, min_think_iters=1, halting=True, halt_criterion='sigmoid',
+                halt_q_head=True, halt_q_policy=True, halt_q_mlp=use_mlp,
+                halt_head_grad=head_grad, halt_head_grad_scale=grad_scale,
+                halt_soft_tau=tau, value_iters=1, output_dim_1=4, obs_channels=4,
+                action_head='readout', cell_pos_embed=True, has_cell_mask=True,
+            )
+
+        net_off = make_net(False)
+        net_full = make_net(True, 1.0)
+        net_scaled = make_net(True, 0.1)
+
+        params = net_full.init(jax.random.PRNGKey(0), x=x)
+        # Non-zero output weights so gradients flow back through q_linear (and q_hidden) into readout_latent_t.
+        params = {
+            'params': {
+                **params['params'],
+                'halt_q_linear': {
+                    'kernel': jax.random.normal(jax.random.PRNGKey(1), (d_model, 2)) * 0.1,
+                    'bias': jnp.array([0.02, -0.03], dtype=jnp.float32),
+                },
+            }
+        }
+
+        def grad_for(net):
+            def loss_fn(pr):
+                (_, _), it = net.apply(pr, x, None, mutable=['intermediates'], halt_steps=c)
+                pi_l, q_l, _ = sac_halt_losses(
+                    it['intermediates']['halt_q_t'][0],
+                    it['intermediates']['halt_step_log_probs'][0],
+                    G, c, 0.995, tau, 1, baseline=V, sql=True,
+                )
+                return pi_l + q_l
+            return jax.grad(loss_fn)(params)['params']
+
+        g_off = grad_for(net_off)
+        g_full = grad_for(net_full)
+        g_scaled = grad_for(net_scaled)
+
+        # Forward outputs are identical across grad-gating settings.
+        (_, _), it_full = net_full.apply(params, x, None, mutable=['intermediates'], halt_steps=c)
+        (_, _), it_scaled = net_scaled.apply(params, x, None, mutable=['intermediates'], halt_steps=c)
+        np.testing.assert_allclose(
+            np.asarray(it_full['intermediates']['halt_q_t'][0]),
+            np.asarray(it_scaled['intermediates']['halt_q_t'][0]),
+            atol=1e-7,
+        )
+
+        # Core grad: 0 when off, >0 when full, exactly 0.1x when scaled.
+        off_norm = sum(float(jnp.linalg.norm(v)) for v in jax.tree_util.tree_leaves(g_off['core']))
+        full_norm = sum(float(jnp.linalg.norm(v)) for v in jax.tree_util.tree_leaves(g_full['core']))
+        assert off_norm == 0.0
+        assert full_norm > 0.0
+        for lf, ls in zip(jax.tree_util.tree_leaves(g_full['core']), jax.tree_util.tree_leaves(g_scaled['core'])):
+            np.testing.assert_allclose(np.asarray(ls), 0.1 * np.asarray(lf), rtol=1e-5, atol=1e-6)
+
+        # Q-head parameter grads are completely unaffected by halt_head_grad_scale.
+        head_keys = ('halt_q_hidden', 'halt_q_linear') if use_mlp else ('halt_q_linear',)
+        for k in head_keys:
+            for lf, ls in zip(jax.tree_util.tree_leaves(g_full[k]), jax.tree_util.tree_leaves(g_scaled[k])):
+                np.testing.assert_allclose(np.asarray(ls), np.asarray(lf), rtol=1e-6, atol=1e-7)
+
+

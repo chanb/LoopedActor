@@ -275,12 +275,14 @@ class FPRMMemHaltActorValue(nn.Module):
     halt_q_head: bool = False      # learned halting + halt_objective in ('sac', 'sql'): add 2-output Q(h_n, halt/continue) thinking critic head
     halt_q_policy: bool = False    # halt_objective='sql': use halt_q_t / halt_soft_tau as halting logits (no separate halt_linear head)
     halt_double_q: bool = False    # halt_q_head=True: add a second 2-output Q head (halt_q_linear_2) for Clipped Double-Q
+    halt_q_mlp: bool = False       # halt_q_head=True: use a 2-layer GeLU MLP (d_model -> d_model -> 2) instead of a single linear layer
     halt_soft_tau: float = 1e-3    # temperature tau used when halt_q_policy=True
     halt_q_tau_discount: float = 1.0  # per-pass discount d on tau_n = d^(n-1) * halt_soft_tau (d = discount_compute for halt_q_disc_center)
     halt_threshold: float = 1e-3   # 'kl' / 'l2': the threshold (or initial base threshold for 'kl_sigmoid' / 'l2_sigmoid')
     halt_thresh_alpha: float = 2.0    # 'kl_sigmoid' / 'l2_sigmoid': fixed sharpness alpha > 0 on (log theta(h_n) - log S_(n+1))
     halt_thresh_mod_max: float = 3.0  # 'kl_sigmoid' / 'l2_sigmoid': max latent modulation +/-Delta in nats around base log-threshold
-    halt_head_grad: bool = False   # 'sigmoid': let the halting loss backpropagate into the trunk through the head's h_n input
+    halt_head_grad: bool = False   # 'sigmoid': let the halting / Q-head loss backpropagate into the trunk through h_n
+    halt_head_grad_scale: float = 1.0  # when halt_head_grad=True: scale factor on the gradient flowing from the halting/Q head into the trunk (head grads stay 1.0x)
     halt_sg_survival: bool = False  # 'sigmoid': halt_log_prob's gradient skips the continue terms log(1 - h_c'), c' < c
     halt_kl_reverse: bool = False  # KL_i = KL(pi_{i-1} || pi_i) (see the module docstring)
     stable_kl: bool = False        # KL_i without the fp32 rounding floor (see the module docstring)
@@ -316,16 +318,21 @@ class FPRMMemHaltActorValue(nn.Module):
         assert not self.halt_q_policy or (is_learned_halt and self.halt_q_head and self.halt_criterion == 'sigmoid'), \
             "halt_q_policy requires halting=True, halt_criterion='sigmoid', and halt_q_head=True"
         assert not self.halt_q_policy or self.halt_soft_tau > 0.0, f"halt_soft_tau must be > 0, got {self.halt_soft_tau}"
+        assert self.halt_head_grad_scale >= 0.0, f"halt_head_grad_scale must be >= 0, got {self.halt_head_grad_scale}"
+        H = self.config.d_model
         if is_learned_halt:
             if not self.halt_q_policy:
                 self.halt_linear = nn.Dense(1, kernel_init=nn.initializers.zeros, bias_init=nn.initializers.zeros)
             if self.halt_q_head:
                 q_init = nn.initializers.normal(stddev=1e-5) if self.halt_double_q else nn.initializers.zeros
+                if self.halt_q_mlp:
+                    self.halt_q_hidden = nn.Dense(H, bias_init=nn.initializers.zeros)
                 self.halt_q_linear = nn.Dense(2, kernel_init=q_init, bias_init=nn.initializers.zeros)
                 if self.halt_double_q:
+                    if self.halt_q_mlp:
+                        self.halt_q_hidden_2 = nn.Dense(H, bias_init=nn.initializers.zeros)
                     self.halt_q_linear_2 = nn.Dense(2, kernel_init=q_init, bias_init=nn.initializers.zeros)
         check_tokenizer(self.tokenizer, self.action_head, self.obs_channels)
-        H = self.config.d_model
         self.cell_projection = nn.Dense(H)
         if self.tokenizer != 'cell':
             self.obs_tokenizer = ObsTokenizer(
@@ -401,8 +408,12 @@ class FPRMMemHaltActorValue(nn.Module):
                 if not self.halt_q_policy:
                     self.halt_linear(jnp.zeros((1, H)))
                 if self.halt_q_head:
+                    if self.halt_q_mlp:
+                        self.halt_q_hidden(jnp.zeros((1, H)))
                     self.halt_q_linear(jnp.zeros((1, H)))
                     if self.halt_double_q:
+                        if self.halt_q_mlp:
+                            self.halt_q_hidden_2(jnp.zeros((1, H)))
                         self.halt_q_linear_2(jnp.zeros((1, H)))
         params = self.variables['params']
         core_p, actor_p = params['core'], params['actor_head']
@@ -439,11 +450,19 @@ class FPRMMemHaltActorValue(nn.Module):
         token_init = jnp.zeros((B, H), cells.dtype)
         logits_init = jnp.zeros((B, self.output_dim_1), cells.dtype)
 
+        def gate_trunk_grad(v):
+            """Pass v unchanged forward; gate/scale the gradient entering the trunk by halt_head_grad(_scale)."""
+            if not self.halt_head_grad or self.halt_head_grad_scale == 0.0:
+                return jax.lax.stop_gradient(v)
+            if self.halt_head_grad_scale == 1.0:
+                return v
+            sg_v = jax.lax.stop_gradient(v)
+            return sg_v + self.halt_head_grad_scale * (v - sg_v)
+
         def halt_head(h, finite):
             """Logits of (halt, continue) at this pass [B, 2]; continuing is 0, so h_n = sigmoid(logit)."""
             p = self.variables['params']['halt_linear']
-            sg = (lambda v: v) if self.halt_head_grad else jax.lax.stop_gradient
-            logit = (sg(rms_norm(h, eps=cfg.rms_norm_eps)).astype(jnp.float32) @ p['kernel'] + p['bias'])[:, 0]
+            logit = (gate_trunk_grad(rms_norm(h, eps=cfg.rms_norm_eps).astype(jnp.float32)) @ p['kernel'] + p['bias'])[:, 0]
             return jnp.where(finite[:, None], jnp.stack([logit, jnp.zeros_like(logit)], axis=-1), 0.0)
 
         def body(carry, i):
@@ -508,8 +527,7 @@ class FPRMMemHaltActorValue(nn.Module):
             #   log theta(h_n) = log(halt_threshold) + b + Delta * tanh(w . rms_norm(h_n))
             #   logit_n = alpha * (log theta(h_n) - log(S_(n+1) + eps)), fixed alpha > 0.
             p = self.variables['params']['halt_linear']
-            sg = (lambda v: v) if self.halt_head_grad else jax.lax.stop_gradient
-            h_in = sg(rms_norm(readout_latent_t, eps=cfg.rms_norm_eps)).astype(jnp.float32)
+            h_in = gate_trunk_grad(rms_norm(readout_latent_t, eps=cfg.rms_norm_eps).astype(jnp.float32))
             log_theta = (
                 math.log(max(self.halt_threshold, _KL_EPS))
                 + p['bias'][0]
@@ -533,13 +551,20 @@ class FPRMMemHaltActorValue(nn.Module):
         else:
             c = None
         if sigmoid_head and self.halt_q_head:
-            q_p = self.variables['params']['halt_q_linear']
-            q_in = jax.lax.stop_gradient(rms_norm(readout_latent_t, eps=cfg.rms_norm_eps)).astype(jnp.float32)
-            q_t = q_in @ q_p['kernel'] + q_p['bias']  # [T, B, 2]: (Q_halt, Q_continue)
+            q_in = gate_trunk_grad(rms_norm(readout_latent_t, eps=cfg.rms_norm_eps).astype(jnp.float32))
+
+            def _eval_q(hidden_name, linear_name):
+                h_q = q_in
+                if self.halt_q_mlp:
+                    hp = self.variables['params'][hidden_name]
+                    h_q = jax.nn.gelu(h_q @ hp['kernel'] + hp['bias'])
+                lp = self.variables['params'][linear_name]
+                return h_q @ lp['kernel'] + lp['bias']
+
+            q_t = _eval_q('halt_q_hidden', 'halt_q_linear')  # [T, B, 2]: (Q_halt, Q_continue)
             self.sow('intermediates', 'halt_q_t', q_t)
             if self.halt_double_q:
-                q_p2 = self.variables['params']['halt_q_linear_2']
-                q_t2 = q_in @ q_p2['kernel'] + q_p2['bias']
+                q_t2 = _eval_q('halt_q_hidden_2', 'halt_q_linear_2')
                 self.sow('intermediates', 'halt_q_t2', q_t2)
                 q_pol = jnp.minimum(q_t, q_t2)
             else:

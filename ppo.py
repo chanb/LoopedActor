@@ -161,7 +161,8 @@ class Args:
     halt_thresh_es_lr: float = 0.15       # step size on log_theta per rollout (multiplied by corr(eps, fitness) in [-1, 1])
     halt_thresh_es_min: float = 1e-6      # lower clamp on adapted halt_threshold
     halt_thresh_es_max: float = 10.0      # upper clamp on adapted halt_threshold
-    halt_head_grad: bool = False          # 'sigmoid': let the halting loss backpropagate into the trunk through the halting head
+    halt_head_grad: bool = False          # 'sigmoid': let the halting / Q-head loss backpropagate into the trunk through h_n
+    halt_head_grad_scale: float = 1.0     # when halt_head_grad=True: scale factor on gradients entering the trunk from the halting/Q head (head grads stay 1.0x)
     halt_sg_survival: bool = False        # 'sigmoid': log p(c|s) passes no gradient through the continue terms log(1 - h_c'), c' < c
     halt_kl_reverse: bool = False         # KL_n = KL(pi_(n-1) || pi_n), the expectation under the acting policy
     stable_kl: bool = False               # KL from the logit difference, no fp32 rounding floor (models/stable_softmax.py)
@@ -179,6 +180,7 @@ class Args:
     halt_q_center: bool = False           # halt_objective in ('sac', 'sql'): center thinking Q(h_n, k) by state value baseline V(s) (exact shifted Bellman targets)
     halt_q_disc_center: bool = False      # halt_objective in ('sac', 'sql'): predict pass-1-discounted advantage Q_bar(h_n, k) = d^(n-1) Q(h_n, k) - V(s) (zero-mean at all passes; removes sunk-cost ramp)
     halt_double_q: bool = False           # halt_objective in ('sac', 'sql'): clipped Double-Q (two disjoint-half-batch Q heads, min(Q1, Q2) for targets & policy)
+    halt_q_mlp: bool = False              # halt_objective in ('sac', 'sql'): 2-layer GeLU MLP Q-head instead of a single linear layer
     halt_residual_grad: bool = False      # halt_objective in ('sac', 'sql'): omit stop_gradient on bootstrapped W_(n+1) in q_cont_loss (Bellman residual gradient)
     halt_clip: str = 'joint'              # halt_objective='pg': PPO clip of one ratio over log p(path) + log pi_c(a|s) ('joint'),
                                           # or of pi_c(a|s) apart from p(path) as a whole ('path') or from each decision ('each')
@@ -494,7 +496,7 @@ def make_inference_fn(actor_critic_network, stochastic_halt: bool = False):
     return make_policy
 
 
-HALT_PARAMS = ('halt_linear', 'halt_q_linear', 'halt_q_linear_2')  # the halting head's (and thinking critic's) param groups
+HALT_PARAMS = ('halt_linear', 'halt_q_linear', 'halt_q_linear_2', 'halt_q_hidden', 'halt_q_hidden_2')  # the halting head's (and thinking critic's) param groups
 
 
 def muon_labels(params):
@@ -647,12 +649,14 @@ def main(args: Args):
             halt_q_head=stochastic_halt and args.halt_objective in ('sac', 'sql'),
             halt_q_policy=stochastic_halt and args.halt_objective == 'sql',
             halt_double_q=stochastic_halt and args.halt_objective in ('sac', 'sql') and args.halt_double_q,
+            halt_q_mlp=stochastic_halt and args.halt_objective in ('sac', 'sql') and args.halt_q_mlp,
             halt_soft_tau=args.halt_soft_tau,
             halt_q_tau_discount=args.discount_compute if (stochastic_halt and args.halt_objective == 'sql' and args.halt_q_disc_center) else 1.0,
             halt_threshold=args.halt_threshold,
             halt_thresh_alpha=args.halt_thresh_alpha,
             halt_thresh_mod_max=args.halt_thresh_mod_max,
             halt_head_grad=args.halt_head_grad,
+            halt_head_grad_scale=args.halt_head_grad_scale,
             halt_sg_survival=args.halt_sg_survival,
             halt_kl_reverse=args.halt_kl_reverse,
             stable_kl=args.stable_kl,
