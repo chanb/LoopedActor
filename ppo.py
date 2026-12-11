@@ -181,6 +181,7 @@ class Args:
     halt_q_disc_center: bool = False      # halt_objective in ('sac', 'sql'): predict pass-1-discounted advantage Q_bar(h_n, k) = d^(n-1) Q(h_n, k) - V(s) (zero-mean at all passes; removes sunk-cost ramp)
     halt_double_q: bool = False           # halt_objective in ('sac', 'sql'): clipped Double-Q (two disjoint-half-batch Q heads, min(Q1, Q2) for targets & policy)
     halt_q_mlp: bool = False              # halt_objective in ('sac', 'sql'): 2-layer GeLU MLP Q-head instead of a single linear layer
+    halt_gae_lambda: Optional[float] = None  # halt_objective in ('sac', 'sql'): GAE lambda for the halting Q return target G (None = gae_lambda; 0.0 = 1-step TD target)
     halt_residual_grad: bool = False      # halt_objective in ('sac', 'sql'): omit stop_gradient on bootstrapped W_(n+1) in q_cont_loss (Bellman residual gradient)
     halt_clip: str = 'joint'              # halt_objective='pg': PPO clip of one ratio over log p(path) + log pi_c(a|s) ('joint'),
                                           # or of pi_c(a|s) apart from p(path) as a whole ('path') or from each decision ('each')
@@ -621,6 +622,8 @@ def main(args: Args):
         "halt_objective='sql' derives logits directly from halt_q_linear; halt_prior_coef and halt_entropy_cost must be 0 to avoid biasing Q"
     assert args.halt_bellman_tau is None or (args.halt_objective == 'sql' and args.halt_bellman_tau >= 0.0), \
         f"halt_bellman_tau requires halt_objective='sql' and >= 0, got halt_objective={args.halt_objective!r}, halt_bellman_tau={args.halt_bellman_tau}"
+    assert args.halt_gae_lambda is None or (0.0 <= args.halt_gae_lambda <= 1.0), \
+        f"halt_gae_lambda must be in [0, 1], got {args.halt_gae_lambda}"
     assert args.policy_param != 'mix' or (stochastic_halt and args.halt_objective == 'pg'), \
         "policy_param='mix' needs act_iters=C:v with halt_criterion=sigmoid and halt_objective='pg'"
 
@@ -787,7 +790,7 @@ def main(args: Args):
         return training_state, env_state, data, es_eps
 
     def compute_ppo_loss(params, normalizer_params, data, rng, progress):
-        data, value_targets, advantages = data
+        data, value_targets, advantages, halt_value_targets = data
 
         sac_halt = stochastic_halt and args.halt_objective in ('sac', 'sql')
         # The rollout's log mu(c, a | s), or log mu(a | s) alone when the halting head uses SAC.
@@ -876,7 +879,7 @@ def main(args: Args):
             q_t = inter['intermediates']['halt_q_t'][0]              # [T, B, 2]
             q_t2 = inter['intermediates']['halt_q_t2'][0] if args.halt_double_q else None
             pi_loss, q_loss, sac_metrics = sac_halt_losses(
-                q_t, lp_t, value_targets, c, args.discount_compute, args.halt_soft_tau, args.min_think_iters,
+                q_t, lp_t, halt_value_targets, c, args.discount_compute, args.halt_soft_tau, args.min_think_iters,
                 baseline=data.value if (args.halt_q_center or args.halt_q_disc_center) else None,
                 sql=(args.halt_objective == 'sql'),
                 q_t2=q_t2,
@@ -1024,13 +1027,26 @@ def main(args: Args):
             discount=discount,
             truncation_values=truncation_values,
         )
+        if args.halt_gae_lambda is not None and args.halt_gae_lambda != args.gae_lambda:
+            halt_value_targets, _ = compute_gae(
+                truncation=truncation,
+                termination=termination,
+                rewards=rewards,
+                values=data.value,
+                bootstrap_value=bootstrap_value,
+                lambda_=args.halt_gae_lambda,
+                discount=discount,
+                truncation_values=truncation_values,
+            )
+        else:
+            halt_value_targets = value_targets
         if args.normalize_advantage:
             advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
 
         # Epochs of shuffled minibatch updates. With target_kl > 0, the first update whose approx_kl_action exceeds the target is
         # the last one of this rollout: both loops exit, so the skipped updates are never computed. Metrics are the mean
         # over the updates that ran; kl_stop_frac is the fraction skipped.
-        batch_data = (data, value_targets, advantages)
+        batch_data = (data, value_targets, advantages, halt_value_targets)
         num_updates = args.num_epochs_per_rollout * args.num_minibatches_per_rollout
         minibatch = jax.tree_util.tree_map(
             lambda x: x.reshape((args.num_minibatches_per_rollout, -1) + x.shape[2:])[0], batch_data)

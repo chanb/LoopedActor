@@ -10,7 +10,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from models.fprm import FPRMConfig  # noqa: E402
 from models.fprm_mem_halt import FPRMMemHaltActorValue  # noqa: E402
-from ppo import sac_halt_losses  # noqa: E402
+from ppo import compute_gae, sac_halt_losses  # noqa: E402
 
 
 def test_sac_halt_losses_by_hand_and_zero_lookahead():
@@ -406,5 +406,33 @@ def test_sql_halt_head_grad_and_scale():
         for k in head_keys:
             for lf, ls in zip(jax.tree_util.tree_leaves(g_full[k]), jax.tree_util.tree_leaves(g_scaled[k])):
                 np.testing.assert_allclose(np.asarray(ls), np.asarray(lf), rtol=1e-6, atol=1e-7)
+
+
+def test_halt_gae_lambda_zero_is_one_step_td():
+    # Rollout of length 3, 2 envs: env 0 terminates at t=1, env 1 truncates at t=1.
+    d = 0.995
+    gamma_act = 0.99
+    c = jnp.array([[2, 4], [3, 1], [1, 5]], dtype=jnp.int32)
+    compute_disc = d ** (c.astype(jnp.float32) - 1.0)
+    raw_rewards = jnp.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], dtype=jnp.float32)
+    rewards = raw_rewards * compute_disc
+    discount = gamma_act * compute_disc
+    values = jnp.array([[0.4, 0.5], [0.6, 0.3], [0.2, 0.7]], dtype=jnp.float32)
+    bootstrap_value = jnp.array([0.8, 0.9], dtype=jnp.float32)
+    termination = jnp.array([[0.0, 0.0], [1.0, 0.0], [0.0, 0.0]], dtype=jnp.float32)
+    truncation = jnp.array([[0.0, 0.0], [0.0, 1.0], [0.0, 0.0]], dtype=jnp.float32)
+    truncation_values = jnp.array([[0.6, 0.3], [0.2, 0.75], [0.8, 0.9]], dtype=jnp.float32)
+
+    vs_td, adv_td = compute_gae(
+        truncation=truncation, termination=termination, rewards=rewards,
+        values=values, bootstrap_value=bootstrap_value,
+        lambda_=0.0, discount=discount, truncation_values=truncation_values,
+    )
+    # Exact 1-step TD target: r_t * d^(c-1) + gamma_act * d^(c-1) * (1 - term_t) * V_next_t
+    v_next = jnp.array([[0.6, 0.3], [0.2, 0.75], [0.8, 0.9]], dtype=jnp.float32)
+    expected_vs = rewards + discount * (1.0 - termination) * v_next
+    np.testing.assert_allclose(np.asarray(vs_td), np.asarray(expected_vs), atol=1e-6)
+    np.testing.assert_allclose(np.asarray(adv_td), np.asarray(expected_vs - values), atol=1e-6)
+
 
 
