@@ -37,6 +37,7 @@ from utils.evaluation import Evaluator
 from envs.utils import make_env
 from models.fprm import FPRMConfig
 from models.fprm_mem_halt import FPRMMemHaltActorValue
+from models.reg_mem_halt import RegMemHaltActorValue
 from models.transformer_baseline import TransformerActorValue
 
 
@@ -118,9 +119,12 @@ class Args:
     # model
     # 'fprm_mem'     — looped FPRM board plus a SEP token and a memory of thought tokens (models/fprm_mem_halt.py); the
     #                  think budget is act_iters, the critic a separate FPRM run for value_iters core calls
+    # 'reg_mem'      — register-memory looped actor (models/reg_mem_halt.py): static cell KV cache + N learned
+    #                  registers + append-only compute KV cache, same independent FPRM critic & halting
     # 'single_block' — FPRM core applied once (no looping)
     # 'multi_block'  — num_blocks FPRM cores without weight tying (~num_blocks x params)
     architecture: str = 'fprm_mem'
+    num_registers: int = 8                # reg_mem: number of learned register tokens x_{1:N}
     num_blocks: int = 8                   # blocks of the multi_block baseline
     # observation tokenization (all architectures): 'cell' = one token per grid cell from its channels +
     # geometry; 'flat' = one token per observation dimension; 'conv' = 3x3 conv, one token per output channel
@@ -182,6 +186,7 @@ class Args:
     halt_double_q: bool = False           # halt_objective in ('sac', 'sql'): clipped Double-Q (two disjoint-half-batch Q heads, min(Q1, Q2) for targets & policy)
     halt_q_mlp: bool = False              # halt_objective in ('sac', 'sql'): 2-layer GeLU MLP Q-head instead of a single linear layer
     halt_gae_lambda: Optional[float] = None  # halt_objective in ('sac', 'sql'): GAE lambda for the halting Q return target G (None = gae_lambda; 0.0 = 1-step TD target)
+    halt_is_rho_max: float = 0.0          # halt_objective in ('sac', 'sql'): > 0 enables unbiased state-gated IS MSE for Q(halt | h_n) on min_iters <= n < c where max_a pi_n(a|s)/pi_c(a|s) <= this (0 = off, n == c only)
     halt_residual_grad: bool = False      # halt_objective in ('sac', 'sql'): omit stop_gradient on bootstrapped W_(n+1) in q_cont_loss (Bellman residual gradient)
     halt_clip: str = 'joint'              # halt_objective='pg': PPO clip of one ratio over log p(path) + log pi_c(a|s) ('joint'),
                                           # or of pi_c(a|s) apart from p(path) as a whole ('path') or from each decision ('each')
@@ -263,8 +268,12 @@ def halt_signal_diag(x, gain, mask, head_logit, prefix, n_bins=5, newton_iters=2
     return {f'halt_diag/{prefix}_{k}': jax.lax.stop_gradient(v) for k, v in out.items()}
 
 
-def sac_halt_losses(q_t, lp_t, G, c, d, tau, min_iters, baseline=None, sql=False, q_t2=None, residual_grad=False, disc_center=False, bellman_tau=None):
-    """Discrete SAC / Soft Q-Learning on the thinking MDP using only executed passes 1..c (zero lookahead, zero IS, no max_c).
+def sac_halt_losses(
+    q_t, lp_t, G, c, d, tau, min_iters,
+    baseline=None, sql=False, q_t2=None, residual_grad=False, disc_center=False, bellman_tau=None,
+    policy_lp_t=None, action=None, is_rho_max=0.0,
+):
+    """Discrete SAC / Soft Q-Learning on the thinking MDP using only executed passes 1..c (zero lookahead, no max_c).
 
     q_t: [T, B, 2] predicted (Q(h_n, halt), Q(h_n, continue)) for pass n = 1..T.
     lp_t: [T, B, 2] halting log-probs (log h_n, log(1 - h_n)).
@@ -275,7 +284,7 @@ def sac_halt_losses(q_t, lp_t, G, c, d, tau, min_iters, baseline=None, sql=False
         continue target: d * W_tilde_(n+1) - (1 - d) * V(s)
     disc_center: when True, q_t predicts pass-1-discounted advantages Q_bar(h_n, k) = d^(n - 1) Q(h_n, k) - V(s)
       with exact zero-mean targets (eliminating the sunk-cost ramp):
-        halt target:     G - V(s)
+        halt target:     G * d^(n - c) - V(s)  (= G - V(s) at n = c)
         continue target: W_bar_(n+1), with per-pass temperature tau_n = d^(n - 1) * tau.
     sql: when True (Soft Q-Learning, policy is softmax(q_t / tau_n)), uses the exact closed-form
       W_m = tau_b_m * logsumexp(Q_m / tau_b_m) (or max_k Q_m(k) when bellman_tau == 0) and returns pi_loss = 0.0.
@@ -283,6 +292,10 @@ def sac_halt_losses(q_t, lp_t, G, c, d, tau, min_iters, baseline=None, sql=False
     q_t2: optional second [T, B, 2] Q head for Clipped Double-Q; heads train on disjoint batch halves and
       targets / actor use min(q_t, q_t2).
     residual_grad: when True, do not stop_gradient on the bootstrapped Q values in W_(n+1) for q_cont_loss.
+    policy_lp_t: optional [T, B, A] per-pass action log-probs log pi_n(a | s) for state-gated IS MSE.
+    action: optional [B] int32 executed action sampled from pi_c(. | s).
+    is_rho_max: when > 0, adds unbiased state-gated importance-weighted MSE terms for Q(halt | h_n) on
+      min_iters <= n < c where max_a (pi_n(a | s) / pi_c(a | s)) <= is_rho_max.
     Returns (pi_loss, q_loss, metrics).
     """
     T, B = q_t.shape[0], q_t.shape[1]
@@ -293,11 +306,33 @@ def sac_halt_losses(q_t, lp_t, G, c, d, tau, min_iters, baseline=None, sql=False
     b = jnp.zeros_like(G) if baseline is None else jax.lax.stop_gradient(baseline)  # [B]
     q_src = jnp.minimum(q_t, q_t2) if q_t2 is not None else q_t
 
-    # 1. Halt Q-target at the executed halting pass n = c.
-    if disc_center:
-        G_target = jax.lax.stop_gradient(G - b)  # [B]: zero-mean at every c
+    # 1. Halt Q-target at the executed halting pass n = c (and optionally state-gated IS passes min_iters <= n < c).
+    use_is = is_rho_max > 0.0
+    if use_is:
+        assert policy_lp_t is not None and action is not None, "is_rho_max > 0 requires policy_lp_t and action"
+        c_f = c_i.astype(jnp.float32)[None, :]  # [1, B]
+        if disc_center:
+            G_target_n = jax.lax.stop_gradient(G[None, :] * (d ** (n - c_f)) - b[None, :])  # [T, B]
+        else:
+            G_target_n = jax.lax.stop_gradient(G[None, :] * (d ** (1.0 - c_f)) - b[None, :])  # [T, B]
+        lp_all = jax.lax.stop_gradient(policy_lp_t.astype(jnp.float32))  # [T, B, A]
+        lp_c_all = jnp.take_along_axis(lp_all, (c_i - 1)[None, :, None], axis=0)  # [1, B, A]
+        log_rho_all = jnp.where(jnp.isfinite(lp_all), lp_all - lp_c_all, -jnp.inf)  # [T, B, A]
+        # State-only gate max_a (pi_n(a|s) / pi_c(a|s)) <= is_rho_max (action-independent => unbiased).
+        max_log_rho = jnp.max(log_rho_all, axis=-1)  # [T, B]
+        action_i = action.astype(jnp.int32)
+        log_rho_a = jnp.take_along_axis(log_rho_all, action_i[None, :, None], axis=-1)[..., 0]  # [T, B]
+        at_c = n == c_i[None, :]  # [T, B]
+        pre_c = (n >= min_iters) & (n < c_i[None, :])  # [T, B]
+        is_gate = pre_c & (max_log_rho <= jnp.log(is_rho_max))  # [T, B]
+        rho_a = jnp.exp(jnp.where(is_gate, log_rho_a, 0.0))  # [T, B], safe from overflow off-gate
+        halt_active = at_c | is_gate  # [T, B]
+        halt_w = jnp.where(at_c, 1.0, jnp.where(is_gate, rho_a, 0.0))  # [T, B]
     else:
-        G_target = jax.lax.stop_gradient(G * d ** (1.0 - c_i.astype(jnp.float32)) - b)  # [B]
+        if disc_center:
+            G_target = jax.lax.stop_gradient(G - b)  # [B]: zero-mean at every c
+        else:
+            G_target = jax.lax.stop_gradient(G * d ** (1.0 - c_i.astype(jnp.float32)) - b)  # [B]
 
     # 2. Continue Q-target at executed continue passes min_iters <= n < c.
     #    At n + 1 == T (forced-halt cap), W_T = Q(h_T, halt); otherwise W_m = sum_k p_m(k) (Q_m(k) - tau_m log p_m(k)).
@@ -323,7 +358,11 @@ def sac_halt_losses(q_t, lp_t, G, c, d, tau, min_iters, baseline=None, sql=False
 
     if q_t2 is None:
         q_halt_c = jnp.take_along_axis(q_t[..., 0], (c_i - 1)[None], axis=0)[0]  # [B]
-        q_halt_loss = 0.5 * jnp.mean((q_halt_c - G_target) ** 2)
+        if use_is:
+            q_halt_err = halt_w * (q_t[..., 0] - G_target_n) ** 2
+            q_halt_loss = 0.5 * jnp.sum(jnp.where(halt_active, q_halt_err, 0.0)) / jnp.maximum(jnp.sum(halt_active), 1.0)
+        else:
+            q_halt_loss = 0.5 * jnp.mean((q_halt_c - G_target) ** 2)
         q_cont_err = (q_t[..., 1] - cont_target) ** 2
         q_cont_loss = 0.5 * jnp.sum(jnp.where(cont_mask, q_cont_err, 0.0)) / jnp.maximum(jnp.sum(cont_mask), 1.0)
     else:
@@ -332,8 +371,14 @@ def sac_halt_losses(q_t, lp_t, G, c, d, tau, min_iters, baseline=None, sql=False
         q1_halt_c = jnp.take_along_axis(q_t[..., 0], (c_i - 1)[None], axis=0)[0]
         q2_halt_c = jnp.take_along_axis(q_t2[..., 0], (c_i - 1)[None], axis=0)[0]
         q_halt_c = jnp.minimum(q1_halt_c, q2_halt_c)
-        q1_halt_loss = 0.5 * jnp.sum(jnp.where(m1, (q1_halt_c - G_target) ** 2, 0.0)) / jnp.maximum(jnp.sum(m1), 1.0)
-        q2_halt_loss = 0.5 * jnp.sum(jnp.where(m2, (q2_halt_c - G_target) ** 2, 0.0)) / jnp.maximum(jnp.sum(m2), 1.0)
+        if use_is:
+            hm1 = halt_active & m1[None]
+            hm2 = halt_active & m2[None]
+            q1_halt_loss = 0.5 * jnp.sum(jnp.where(hm1, halt_w * (q_t[..., 0] - G_target_n) ** 2, 0.0)) / jnp.maximum(jnp.sum(hm1), 1.0)
+            q2_halt_loss = 0.5 * jnp.sum(jnp.where(hm2, halt_w * (q_t2[..., 0] - G_target_n) ** 2, 0.0)) / jnp.maximum(jnp.sum(hm2), 1.0)
+        else:
+            q1_halt_loss = 0.5 * jnp.sum(jnp.where(m1, (q1_halt_c - G_target) ** 2, 0.0)) / jnp.maximum(jnp.sum(m1), 1.0)
+            q2_halt_loss = 0.5 * jnp.sum(jnp.where(m2, (q2_halt_c - G_target) ** 2, 0.0)) / jnp.maximum(jnp.sum(m2), 1.0)
         q_halt_loss = 0.5 * (q1_halt_loss + q2_halt_loss)
 
         cm1 = cont_mask & m1[None]
@@ -363,6 +408,11 @@ def sac_halt_losses(q_t, lp_t, G, c, d, tau, min_iters, baseline=None, sql=False
         'halt_soft_continue_gain': jnp.sum(jnp.where(dec_mask, q_sg[..., 1] - q_sg[..., 0], 0.0)) / n_dec,
         'halt_q_halt_mean': jnp.mean(q_halt_c),
     }
+    if use_is:
+        metrics['halt_is_accept_rate'] = jax.lax.stop_gradient(jnp.sum(is_gate) / jnp.maximum(jnp.sum(pre_c), 1.0))
+        metrics['halt_is_rho_mean'] = jax.lax.stop_gradient(
+            jnp.sum(jnp.where(is_gate, rho_a, 0.0)) / jnp.maximum(jnp.sum(is_gate), 1.0)
+        )
     if q_t2 is not None:
         metrics['halt_q_diff'] = jax.lax.stop_gradient(jnp.mean(jnp.abs(q_t - q_t2)))
     return pi_loss, q_loss, metrics
@@ -564,7 +614,7 @@ def main(args: Args):
 
     cap, mode = args.act_iters.split(':')
     assert mode in ('u', 'v') and int(cap) >= 1, f"act_iters must be '<C>:u' or '<C>:v', got {args.act_iters!r}"
-    args.think_cap, args.variable_budget = int(cap), args.architecture == 'fprm_mem' and mode == 'v'
+    args.think_cap, args.variable_budget = int(cap), args.architecture in ('fprm_mem', 'reg_mem') and mode == 'v'
 
     args.exp_name = f"{args.wandb_name_tag + '__' if args.wandb_name_tag != '' else ''}{args.env_id}__{args.architecture}__{args.seed}__{os.path.basename(__file__)[: -len('.py')]}__{int(time.time())}"
 
@@ -624,6 +674,8 @@ def main(args: Args):
         f"halt_bellman_tau requires halt_objective='sql' and >= 0, got halt_objective={args.halt_objective!r}, halt_bellman_tau={args.halt_bellman_tau}"
     assert args.halt_gae_lambda is None or (0.0 <= args.halt_gae_lambda <= 1.0), \
         f"halt_gae_lambda must be in [0, 1], got {args.halt_gae_lambda}"
+    assert args.halt_is_rho_max == 0.0 or (args.halt_is_rho_max >= 1.0 and args.halt_objective in ('sac', 'sql')), \
+        f"halt_is_rho_max must be 0.0 (off) or >= 1.0 with halt_objective in ('sac', 'sql'), got halt_is_rho_max={args.halt_is_rho_max}, halt_objective={args.halt_objective!r}"
     assert args.policy_param != 'mix' or (stochastic_halt and args.halt_objective == 'pg'), \
         "policy_param='mix' needs act_iters=C:v with halt_criterion=sigmoid and halt_objective='pg'"
 
@@ -678,6 +730,46 @@ def main(args: Args):
             tokenizer=args.tokenizer,
             tokenizer_conv_features=args.tokenizer_conv_features,
             thought_norm=args.cot_thought_norm,
+            null_mem_token=args.null_mem_token,
+        )
+    elif args.architecture == 'reg_mem':
+        assert args.halt_clip in ('joint', 'path', 'each'), f"halt_clip must be joint, path or each, got {args.halt_clip}"
+        actor_critic_network = RegMemHaltActorValue(
+            halting=args.variable_budget,
+            m=env.m,
+            n=env.n,
+            config=fprm_config,
+            num_registers=args.num_registers,
+            max_think_iters=args.think_cap,
+            min_think_iters=args.min_think_iters,
+            halt_criterion=args.halt_criterion,
+            halt_q_head=stochastic_halt and args.halt_objective in ('sac', 'sql'),
+            halt_q_policy=stochastic_halt and args.halt_objective == 'sql',
+            halt_double_q=stochastic_halt and args.halt_objective in ('sac', 'sql') and args.halt_double_q,
+            halt_q_mlp=stochastic_halt and args.halt_objective in ('sac', 'sql') and args.halt_q_mlp,
+            halt_soft_tau=args.halt_soft_tau,
+            halt_q_tau_discount=args.discount_compute if (stochastic_halt and args.halt_objective == 'sql' and args.halt_q_disc_center) else 1.0,
+            halt_threshold=args.halt_threshold,
+            halt_thresh_alpha=args.halt_thresh_alpha,
+            halt_thresh_mod_max=args.halt_thresh_mod_max,
+            halt_head_grad=args.halt_head_grad,
+            halt_head_grad_scale=args.halt_head_grad_scale,
+            halt_sg_survival=args.halt_sg_survival,
+            halt_kl_reverse=args.halt_kl_reverse,
+            stable_kl=args.stable_kl,
+            stable_softmax=args.stable_softmax,
+            policy_param=args.policy_param,
+            logit_sum_stop_grad=args.logit_sum_stop_grad,
+            mix_weight_stop_grad=args.mix_weight_stop_grad,
+            value_iters=args.value_iters,
+            output_dim_1=action_size,
+            obs_channels=obs_channels,
+            action_head=action_head,
+            cell_pos_embed=args.cell_pos_embed,
+            cell_rope=args.cell_rope,
+            has_cell_mask=has_cell_mask,
+            tokenizer=args.tokenizer,
+            tokenizer_conv_features=args.tokenizer_conv_features,
             null_mem_token=args.null_mem_token,
         )
     elif args.architecture in ('single_block', 'multi_block'):
@@ -886,6 +978,9 @@ def main(args: Args):
                 residual_grad=args.halt_residual_grad,
                 disc_center=args.halt_q_disc_center,
                 bellman_tau=args.halt_bellman_tau,
+                policy_lp_t=inter['intermediates']['policy_log_probs_t'][0] if args.halt_is_rho_max > 0.0 else None,
+                action=data.action if args.halt_is_rho_max > 0.0 else None,
+                is_rho_max=args.halt_is_rho_max,
             )
             halt_loss = pi_loss + q_loss
             halt_metrics.update(sac_metrics)

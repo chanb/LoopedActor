@@ -1,0 +1,599 @@
+"""Register-Memory Looped Actor (`reg_mem`) with a static cell KV cache, learned registers,
+append-only per-layer compute KV cache, and an independent fixed-budget FPRM critic.
+
+Overview (N registers, C = max_think_iters compute passes, L = num_layers):
+  Pre-loop (computed once per decision):
+    - Cell tokens `cells = cell_projection(obs_cells)` [B, P, H] (+ optional `cell_pos_embed`).
+    - For each layer l = 0..L-1, project `rms_norm(cells)` to static cell K/V [B, P, nh, hd]
+      (applying 2-D RoPE to cell keys if `cell_rope=True`).
+    - Preallocate per-layer compute KV cache `mem_k, mem_v` [L, B, S, nh, hd], with optional
+      static `<NULL>` slot at index 0 (learned `null_k`, fixed `v_null = 0`).
+    - Initialize registers `x^(0)` to learned `reg_init` [N, H].
+
+  Pass c = 0 .. C-1 (rematerialized via `jax.checkpoint` inside `jax.lax.scan`):
+    - Optional coupled residual input mixing: h = a2 * x^(c) + b2 * reg_init (3*L sub-blocks).
+    - For each layer l = 0..L-1:
+        1. Register Self-Attention over x_{1:N} (O(N^2), SSMax, optional XSA).
+        2. Cross-Attention: queries = x_{1:N}, keys/values = [cell_kv[l], (<NULL>), y^(0..c-1)_kv[l]]
+           (O(N * (P + c*N)), SSMax, `cell_mask` + causal compute-slot mask).
+        3. GELU MLP over x_{1:N}.
+        4. Dedicated write head: `(k_y, v_y) = write_kv(rms_norm(h))` [B, N, nh, hd], appended to
+           layer l's compute KV cache for subsequent passes > c.
+    - Next registers `x^(c+1) = h` (cast back to fp32).
+    - Action head and halting head (incl. discount-centered SQL Q-MLP) read `rms_norm(x^(c+1)_1)`
+      (the first register token).
+
+Critic:
+  Separate `FPRMThinkerActorValue` (own parameters) run for a fixed `value_iters` core calls,
+  identical to `FPRMMemHaltActorValue`.
+"""
+
+import math
+
+import distrax
+import flax.linen as nn
+import jax
+import jax.numpy as jnp
+
+from models.fprm import (
+    FPRMConfig,
+    STOP_CONVERGED,
+    STOP_ITERATION_CAP,
+    STOP_NONFINITE,
+    SSMAX_INIT,
+    _logit,
+    compute_residuals,
+    exclusive_self_attention,
+    mlp_hidden_dim,
+    rms_norm,
+    ssmax_scale,
+    trunc_normal_init,
+)
+from models import stable_softmax
+from models.fprm_mem_halt import (
+    _KL_EPS,
+    _decision_passes,
+    _mixed_precision_input,
+    _mlp,
+    _qkv,
+    c_log_probs,
+    decision_log_probs,
+    decision_mask,
+    mix_log_weights,
+    rope_2d,
+    sample_c,
+)
+from models.fprm_thinker import FPRMThinkerActorValue, tokenize
+from models.tokenizers import ObsTokenizer, check_tokenizer, core_config, token_grid_shape
+
+
+# ---------------------------------------------------------------------------
+# RegMemCore parameter container (routed to Muon via `core/**/kernel` 2-D rule)
+# ---------------------------------------------------------------------------
+
+def _reg_residual_scales(params, cfg: FPRMConfig):
+    """(a1, b1, a2, b2) for coupled residual scaling across 3 * num_layers sub-blocks
+    (Self-Attention, Cross-Attention, MLP per layer)."""
+    if not cfg.residual_scaling:
+        return 1.0, 1.0, 1.0, 1.0
+    a1 = jax.nn.sigmoid(params['alpha_1_logit'])
+    a2 = jax.nn.sigmoid(params['alpha_2_logit'])
+    three_l = 3 * cfg.num_layers
+    b2 = 1.0 - a2 * a1**three_l
+    b1 = b2 * (1.0 - a1) / (1.0 - a1**three_l + 1e-5)
+    return a1, b1, a2, b2
+
+
+class RegMemSelfAttn(nn.Module):
+    """Bias-free multi-head self-attention over the N register tokens."""
+    config: FPRMConfig
+
+    @nn.compact
+    def __call__(self, x):
+        cfg = self.config
+        H = cfg.d_model
+        cdt = jnp.dtype(cfg.compute_dtype)
+        _ = nn.Dense(3 * H, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(H)), dtype=cdt, name='qkv_proj')(x)
+        if cfg.ssmax:
+            _ = self.param('ssmax_s', nn.initializers.constant(SSMAX_INIT), (cfg.num_heads,))
+        return nn.Dense(H, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(H)), dtype=cdt, name='o_proj')(x)
+
+
+class RegMemCrossAttn(nn.Module):
+    """Bias-free cross-attention: register queries attending to cell + compute KV cache."""
+    config: FPRMConfig
+
+    @nn.compact
+    def __call__(self, x, cells):
+        cfg = self.config
+        H = cfg.d_model
+        cdt = jnp.dtype(cfg.compute_dtype)
+        _ = nn.Dense(H, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(H)), dtype=cdt, name='q_proj')(x)
+        _ = nn.Dense(2 * H, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(H)), dtype=cdt, name='cell_kv_proj')(cells)
+        if cfg.ssmax:
+            _ = self.param('ssmax_s', nn.initializers.constant(SSMAX_INIT), (cfg.num_heads,))
+        return nn.Dense(H, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(H)), dtype=cdt, name='o_proj')(x)
+
+
+class RegMemMLP(nn.Module):
+    """Bias-free GELU MLP ('up_proj' + 'down_proj')."""
+    config: FPRMConfig
+
+    @nn.compact
+    def __call__(self, x):
+        cfg = self.config
+        H = cfg.d_model
+        inter = mlp_hidden_dim(cfg)
+        cdt = jnp.dtype(cfg.compute_dtype)
+        y = nn.Dense(inter, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(H)), dtype=cdt, name='up_proj')(x)
+        return nn.Dense(H, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(inter)), dtype=cdt, name='down_proj')(y)
+
+
+class RegMemBlock(nn.Module):
+    """Parameter container for one layer: Self-Attn + Cross-Attn + MLP + dedicated KV write head."""
+    config: FPRMConfig
+
+    @nn.compact
+    def __call__(self, x, cells):
+        cfg = self.config
+        H = cfg.d_model
+        cdt = jnp.dtype(cfg.compute_dtype)
+        _ = RegMemSelfAttn(cfg, name='self_attn')(x)
+        _ = RegMemCrossAttn(cfg, name='cross_attn')(x, cells)
+        _ = RegMemMLP(cfg, name='mlp')(x)
+        _ = nn.Dense(2 * H, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(H)), dtype=cdt, name='write_kv')(x)
+        return x
+
+
+class RegMemCore(nn.Module):
+    """Parameter container for the weight-tied register-memory core (routed to Muon via `core`)."""
+    config: FPRMConfig
+
+    @nn.compact
+    def __call__(self, x, cells):
+        cfg = self.config
+        H = cfg.d_model
+        if cfg.residual_scaling:
+            _ = self.param('alpha_1_logit', nn.initializers.constant(_logit(cfg.alpha_1_init)), (H,))
+            _ = self.param('alpha_2_logit', nn.initializers.constant(_logit(cfg.alpha_2_init)), (H,))
+        for i in range(cfg.num_layers):
+            x = RegMemBlock(cfg, name=f'block_{i}')(x, cells)
+        return x
+
+
+# ---------------------------------------------------------------------------
+# Functional pre-loop cell KV encoder & per-step register recurrence
+# ---------------------------------------------------------------------------
+
+def encode_cell_kv(core_p, cells, grid_shape, cfg: FPRMConfig, rope: bool = False):
+    """Project static cell tokens once into per-layer K/V tensors [L, B, P, nh, hd] in compute_dtype."""
+    B, P, H = cells.shape
+    nh = cfg.num_heads
+    hd = H // nh
+    cdt = jnp.dtype(cfg.compute_dtype)
+    cells_norm = rms_norm(cells, cfg.rms_norm_eps).astype(cdt)
+    ks, vs = [], []
+    for i in range(cfg.num_layers):
+        w_kv = core_p[f'block_{i}']['cross_attn']['cell_kv_proj']['kernel'].astype(cdt)
+        kv = (cells_norm @ w_kv).reshape(B, P, 2 * nh, hd)
+        ck, cv = jnp.split(kv, 2, axis=-2)
+        if rope:
+            ck = rope_2d(ck, grid_shape, P)
+        ks.append(ck)
+        vs.append(cv)
+    return jnp.stack(ks, axis=0), jnp.stack(vs, axis=0)
+
+
+def reg_mem_step(core_p, x_reg, reg_init, cell_k, cell_v, cell_mask, mem_k, mem_v, mem_valid, cfg: FPRMConfig):
+    """One recurrent step over N registers attending to themselves and cross-attending to [cells, mem].
+
+    x_reg: [B, N, H] (fp32); reg_init: [B, N, H] (fp32);
+    cell_k, cell_v: [L, B, P, nh, hd] (cdt); cell_mask: optional [B, P] bool;
+    mem_k, mem_v: [L, B, S, nh, hd] (cdt); mem_valid: [S] bool.
+    Returns (x_next [B, N, H] fp32, (yk_stack, yv_stack) each [L, B, N, nh, hd] cdt).
+    """
+    B, N, H = x_reg.shape
+    nh = cfg.num_heads
+    hd = H // nh
+    P = cell_k.shape[2]
+    S = mem_k.shape[2]
+
+    a1, b1, a2, b2 = _reg_residual_scales(core_p, cfg)
+    mixed = a2 * x_reg + b2 * reg_init if cfg.residual_scaling else x_reg
+    h, a1, b1 = _mixed_precision_input(mixed, a1, b1, cfg)
+
+    scale = 1.0 / (math.sqrt(hd) * cfg.softmax_temp)
+    self_mask = jnp.ones((1, 1, 1, N), bool)
+    if cell_mask is not None:
+        key_valid = jnp.concatenate([cell_mask, jnp.broadcast_to(mem_valid[None, :], (B, S))], axis=1)
+        cross_key_mask = key_valid[:, None, None, :]  # [B, 1, 1, P + S]
+    else:
+        cross_key_mask = jnp.concatenate([jnp.ones((P,), bool), mem_valid])[None, None, None, :]  # [1, 1, 1, P + S]
+
+    yk_list, yv_list = [], []
+    for i in range(cfg.num_layers):
+        p = core_p[f'block_{i}']
+
+        # 1. Self-Attention over N registers
+        sa = p['self_attn']
+        q, k, v = _qkv(sa, rms_norm(h, cfg.rms_norm_eps), cfg)  # [B, N, nh, hd]
+        sa_logits = (jnp.einsum('bqhd,bkhd->bhqk', q, k) * scale).astype(jnp.float32)
+        if cfg.ssmax:
+            sa_logits = sa_logits * ssmax_scale(sa['ssmax_s'], self_mask)
+        sa_probs = jax.nn.softmax(sa_logits, axis=-1).astype(h.dtype)
+        sa_out = jnp.einsum('bhqk,bkhd->bqhd', sa_probs, v)
+        if cfg.xsa:
+            sa_out = exclusive_self_attention(sa_out, v)
+        sa_out = sa_out.reshape(B, N, H) @ sa['o_proj']['kernel'].astype(h.dtype)
+        h = a1 * h + b1 * sa_out
+
+        # 2. Cross-Attention: queries = registers, keys/values = [static cells, compute KV cache]
+        ca = p['cross_attn']
+        cq = (rms_norm(h, cfg.rms_norm_eps).astype(h.dtype) @ ca['q_proj']['kernel'].astype(h.dtype)).reshape(B, N, nh, hd)
+        all_k = jnp.concatenate([cell_k[i], mem_k[i]], axis=1)  # [B, P + S, nh, hd]
+        all_v = jnp.concatenate([cell_v[i], mem_v[i]], axis=1)  # [B, P + S, nh, hd]
+        ca_logits = (jnp.einsum('bqhd,bkhd->bhqk', cq, all_k) * scale).astype(jnp.float32)
+        if cfg.ssmax:
+            ca_logits = ca_logits * ssmax_scale(ca['ssmax_s'], cross_key_mask)
+        ca_logits = jnp.where(cross_key_mask, ca_logits, -jnp.inf)
+        ca_probs = jax.nn.softmax(ca_logits, axis=-1).astype(h.dtype)
+        ca_out = jnp.einsum('bhqk,bkhd->bqhd', ca_probs, all_v)
+        ca_out = ca_out.reshape(B, N, H) @ ca['o_proj']['kernel'].astype(h.dtype)
+        h = a1 * h + b1 * ca_out
+
+        # 3. GELU MLP over N registers
+        h = a1 * h + b1 * _mlp(p['mlp'], rms_norm(h, cfg.rms_norm_eps), cfg)
+
+        # 4. Dedicated KV write projection for compute tokens y^(c)_{1:N}
+        w_kv = p['write_kv']['kernel'].astype(h.dtype)
+        y_kv = (rms_norm(h, cfg.rms_norm_eps).astype(h.dtype) @ w_kv).reshape(B, N, 2 * nh, hd)
+        yk, yv = jnp.split(y_kv, 2, axis=-2)
+        yk_list.append(yk)
+        yv_list.append(yv)
+
+    return h.astype(x_reg.dtype), (jnp.stack(yk_list, axis=0), jnp.stack(yv_list, axis=0))
+
+
+# ---------------------------------------------------------------------------
+# Full Actor-Critic Module (drop-in counterpart to FPRMMemHaltActorValue)
+# ---------------------------------------------------------------------------
+
+class RegMemHaltActorValue(nn.Module):
+    """Register-memory looped actor with uniform or learned SQL/SAC/PG halting,
+    and an independent fixed-budget FPRMThinker critic."""
+
+    m: int = 3
+    n: int = 3
+    config: FPRMConfig = FPRMConfig()
+    num_registers: int = 8
+    max_think_iters: int = 8
+    min_think_iters: int = 1
+    halting: bool = True
+    halt_criterion: str = 'sigmoid'
+    halt_q_head: bool = False
+    halt_q_policy: bool = False
+    halt_double_q: bool = False
+    halt_q_mlp: bool = False
+    halt_soft_tau: float = 1e-3
+    halt_q_tau_discount: float = 1.0
+    halt_threshold: float = 1e-3
+    halt_thresh_alpha: float = 2.0
+    halt_thresh_mod_max: float = 3.0
+    halt_head_grad: bool = False
+    halt_head_grad_scale: float = 1.0
+    halt_sg_survival: bool = False
+    halt_kl_reverse: bool = False
+    stable_kl: bool = False
+    stable_softmax: bool = False
+    policy_param: str = 'last'
+    logit_sum_stop_grad: bool = False
+    mix_weight_stop_grad: bool = False
+    value_iters: int = 2
+    output_dim_1: int = 4
+    output_dim_2: int = 1
+    obs_channels: int = 0
+    action_head: str = 'readout'
+    cell_pos_embed: bool = False
+    cell_rope: bool = False
+    has_cell_mask: bool = False
+    remat: bool = True
+    null_mem_token: bool = False
+    tokenizer: str = 'cell'
+    tokenizer_conv_features: int = 64
+
+    def setup(self):
+        assert self.action_head == 'readout', f"reg_mem supports action_head='readout', got {self.action_head!r}"
+        assert self.num_registers >= 1, self.num_registers
+        assert self.max_think_iters >= 1 and self.value_iters >= 1, (self.max_think_iters, self.value_iters)
+        assert self.halt_criterion in ('kl', 'l2', 'sigmoid', 'kl_sigmoid', 'l2_sigmoid'), self.halt_criterion
+        assert self.policy_param in ('last', 'sum', 'mix'), self.policy_param
+        is_learned_halt = self.halting and self.halt_criterion in ('sigmoid', 'kl_sigmoid', 'l2_sigmoid')
+        assert self.policy_param != 'mix' or is_learned_halt, \
+            "policy_param='mix' needs a learned stochastic halting head"
+        assert not self.halt_q_policy or (is_learned_halt and self.halt_q_head and self.halt_criterion == 'sigmoid'), \
+            "halt_q_policy requires halting=True, halt_criterion='sigmoid', and halt_q_head=True"
+        assert not self.halt_q_policy or self.halt_soft_tau > 0.0, f"halt_soft_tau must be > 0, got {self.halt_soft_tau}"
+        assert self.halt_head_grad_scale >= 0.0, f"halt_head_grad_scale must be >= 0, got {self.halt_head_grad_scale}"
+
+        H = self.config.d_model
+        if is_learned_halt:
+            if not self.halt_q_policy:
+                self.halt_linear = nn.Dense(1, kernel_init=nn.initializers.zeros, bias_init=nn.initializers.zeros)
+            if self.halt_q_head:
+                q_init = nn.initializers.normal(stddev=1e-5) if self.halt_double_q else nn.initializers.zeros
+                if self.halt_q_mlp:
+                    self.halt_q_hidden = nn.Dense(H, bias_init=nn.initializers.zeros)
+                self.halt_q_linear = nn.Dense(2, kernel_init=q_init, bias_init=nn.initializers.zeros)
+                if self.halt_double_q:
+                    if self.halt_q_mlp:
+                        self.halt_q_hidden_2 = nn.Dense(H, bias_init=nn.initializers.zeros)
+                    self.halt_q_linear_2 = nn.Dense(2, kernel_init=q_init, bias_init=nn.initializers.zeros)
+
+        check_tokenizer(self.tokenizer, self.action_head, self.obs_channels)
+        self.cell_projection = nn.Dense(H)
+        if self.tokenizer != 'cell':
+            self.obs_tokenizer = ObsTokenizer(
+                self.tokenizer, self.m, self.n, self.obs_channels, H, self.tokenizer_conv_features,
+            )
+        if self.cell_pos_embed:
+            assert self.tokenizer == 'cell', 'cell_pos_embed needs tokenizer=cell'
+            self.cell_pos = self.param('cell_pos_embed', nn.initializers.normal(stddev=0.02), (self.m * self.n, H))
+
+        # Learned initial register tokens x^(0)_{1:N} (randomly initialized).
+        self.reg_init = self.param('reg_init', nn.initializers.normal(stddev=0.02), (self.num_registers, H))
+
+        if self.null_mem_token:
+            hd = H // self.config.num_heads
+            self.null_k = self.param(
+                'null_k',
+                nn.initializers.normal(stddev=0.02),
+                (self.config.num_layers, self.config.num_heads, hd),
+            )
+
+        self.core = RegMemCore(core_config(self.config, self.tokenizer))
+        self.actor_head = nn.Dense(self.output_dim_1, bias_init=nn.initializers.zeros)
+
+        # Independent fixed-budget plain-FPRM critic (identical to FPRMMemHaltActorValue).
+        self.critic = FPRMThinkerActorValue(
+            m=self.m, n=self.n, config=self.config, max_think_iters=self.value_iters, min_think_iters=self.value_iters,
+            halt_criterion='latent_residual', halt_residual_thresh=-1.0, output_dim_1=1,
+            output_dim_2=self.output_dim_2, obs_channels=self.obs_channels, action_head='readout',
+            cell_pos_embed=self.cell_pos_embed or (self.cell_rope and self.tokenizer == 'cell'),
+            has_cell_mask=self.has_cell_mask,
+            tokenizer=self.tokenizer, tokenizer_conv_features=self.tokenizer_conv_features,
+        )
+
+    def __call__(self, x, normalizer_params=None, halt_key=None, halt_steps=None, halt_threshold=None):
+        _, value = self.critic(x, normalizer_params)
+        raw_x_flat = x.reshape(-1, x.shape[-1])
+        if normalizer_params is not None:
+            x = (x - normalizer_params.mean) / normalizer_params.std
+
+        cfg = core_config(self.config, self.tokenizer)
+        input_shape = x.shape
+        x_flat = x.reshape(-1, input_shape[-1])
+        B = x_flat.shape[0]
+        H = cfg.d_model
+        N = self.num_registers
+        T = self.max_think_iters
+        offset = 1 if self.null_mem_token else 0
+        S = T * N + offset  # in-bounds for dynamic_update_slice on every c in 0..T-1
+        sigmoid_head = self.halting and self.halt_criterion in ('sigmoid', 'kl_sigmoid', 'l2_sigmoid')
+        latent_thresh_head = self.halting and self.halt_criterion in ('kl_sigmoid', 'l2_sigmoid')
+
+        cell_mask = None
+        if self.tokenizer == 'cell':
+            cells = self.cell_projection(tokenize(x_flat, self.m, self.n, self.obs_channels))
+            if self.has_cell_mask:
+                assert self.obs_channels > 0, 'has_cell_mask requires obs_channels > 0'
+                cell_mask = tokenize(raw_x_flat, self.m, self.n, self.obs_channels)[..., -1] > 0.5  # [B, P]
+            if self.cell_pos_embed:
+                cells = cells + self.cell_pos.astype(cells.dtype)
+        else:
+            cells = self.obs_tokenizer(x_flat)
+        grid_shape = token_grid_shape(self.tokenizer, self.m, self.n, x_flat.shape[-1], self.tokenizer_conv_features)
+
+        if self.is_initializing():
+            self.core(jnp.zeros((1, N, H), cells.dtype), cells[:1])
+            self.actor_head(jnp.zeros((1, H)))
+            if sigmoid_head:
+                if not self.halt_q_policy:
+                    self.halt_linear(jnp.zeros((1, H)))
+                if self.halt_q_head:
+                    if self.halt_q_mlp:
+                        self.halt_q_hidden(jnp.zeros((1, H)))
+                    self.halt_q_linear(jnp.zeros((1, H)))
+                    if self.halt_double_q:
+                        if self.halt_q_mlp:
+                            self.halt_q_hidden_2(jnp.zeros((1, H)))
+                        self.halt_q_linear_2(jnp.zeros((1, H)))
+
+        params = self.variables['params']
+        core_p, actor_p = params['core'], params['actor_head']
+
+        # Pre-loop: project static cell tokens into per-layer K/V cache once.
+        cell_k, cell_v = encode_cell_kv(core_p, cells, grid_shape, cfg, rope=self.cell_rope)
+
+        # Preallocate per-layer compute KV cache.
+        kv_shape = (cfg.num_layers, B, S, cfg.num_heads, H // cfg.num_heads)
+        mem_k0 = jnp.zeros(kv_shape, cfg.compute_dtype)
+        mem_v0 = jnp.zeros(kv_shape, cfg.compute_dtype)
+        if self.null_mem_token:
+            null_k = jnp.broadcast_to(
+                self.null_k[:, None].astype(cfg.compute_dtype),
+                (cfg.num_layers, B, cfg.num_heads, H // cfg.num_heads),
+            )
+            mem_k0 = mem_k0.at[:, :, 0].set(null_k)
+        memory = (mem_k0, mem_v0)
+
+        reg0 = jnp.broadcast_to(self.reg_init[None].astype(cells.dtype), (B, N, H))
+        logits_init = jnp.zeros((B, self.output_dim_1), cells.dtype)
+        reg_mask = jnp.ones((B, N), bool)
+
+        def gate_trunk_grad(v):
+            if not self.halt_head_grad or self.halt_head_grad_scale == 0.0:
+                return jax.lax.stop_gradient(v)
+            if self.halt_head_grad_scale == 1.0:
+                return v
+            sg_v = jax.lax.stop_gradient(v)
+            return sg_v + self.halt_head_grad_scale * (v - sg_v)
+
+        def halt_head(h, finite):
+            p = self.variables['params']['halt_linear']
+            logit = (gate_trunk_grad(rms_norm(h, eps=cfg.rms_norm_eps).astype(jnp.float32)) @ p['kernel'] + p['bias'])[:, 0]
+            return jnp.where(finite[:, None], jnp.stack([logit, jnp.zeros_like(logit)], axis=-1), 0.0)
+
+        def body(carry, i):
+            x_reg, logits_prev, nonfinite, (mem_k, mem_v) = carry
+            mem_valid = jnp.arange(S) < (offset + i * N)
+            x_next, (yk, yv) = reg_mem_step(
+                core_p, x_reg, reg0, cell_k, cell_v, cell_mask, mem_k, mem_v, mem_valid, cfg,
+            )
+            # Write y^(c)_{1:N} K/V into slots [offset + i*N : offset + (i+1)*N]
+            write_start = offset + i * N
+            mem_k = jax.lax.dynamic_update_slice(mem_k, yk, (0, 0, write_start, 0, 0))
+            mem_v = jax.lax.dynamic_update_slice(mem_v, yv, (0, 0, write_start, 0, 0))
+
+            h_readout = x_next[:, 0]  # x^(c+1)_1
+            logits = rms_norm(h_readout, eps=cfg.rms_norm_eps) @ actor_p['kernel'] + actor_p['bias']
+            finite = jnp.all(jnp.isfinite(logits), axis=-1) & jnp.all(jnp.isfinite(x_next), axis=(-2, -1))
+            x_next = jnp.where(finite[:, None, None], x_next, x_reg)
+            logits = jnp.where(finite[:, None], logits, logits_prev)
+            h_prev = x_reg[:, 0]
+            h_new = x_next[:, 0]
+
+            latent_res, _, _ = compute_residuals(x_reg, x_next, reg_mask, cfg.eps)
+            dh = rms_norm(h_new, eps=cfg.rms_norm_eps) - rms_norm(h_prev, eps=cfg.rms_norm_eps)
+            l2 = jnp.linalg.norm(jax.lax.stop_gradient(dh).astype(jnp.float32), axis=-1)
+            logits_k = (
+                halt_head(h_new, finite)
+                if (sigmoid_head and not latent_thresh_head and not self.halt_q_policy)
+                else jnp.zeros((B, 1), jnp.float32)
+            )
+            nonfinite = nonfinite | ~finite
+            carry = (x_next, logits, nonfinite, (mem_k, mem_v))
+            return carry, (logits, logits_k, l2, nonfinite, latent_res, h_new)
+
+        if self.remat:
+            body = jax.checkpoint(body, prevent_cse=False)
+        init = (reg0, logits_init, jnp.zeros((B,), bool), memory)
+        _, (logits_t, head_t, l2_t, nonfinite_t, latent_res_t, readout_latent_t) = jax.lax.scan(body, init, jnp.arange(T))
+
+        if self.policy_param == 'sum':
+            csum = jnp.cumsum(logits_t, axis=0)
+            logits_t = (jax.lax.stop_gradient(csum - logits_t) + logits_t) if self.logit_sum_stop_grad else csum
+
+        prev_t = jnp.concatenate([jnp.zeros_like(logits_t[:1]), logits_t[:-1]], axis=0)
+        z_q, z_p = (prev_t, logits_t) if self.halt_kl_reverse else (logits_t, prev_t)
+        if self.stable_kl:
+            kl_t = stable_softmax.kl(z_q, z_p)
+        else:
+            lp_q, lp_p = jax.nn.log_softmax(z_q, axis=-1), jax.nn.log_softmax(z_p, axis=-1)
+            kl_t = jnp.sum(jnp.exp(lp_q) * (lp_q - lp_p), axis=-1)
+        kl_t = jax.lax.stop_gradient(kl_t).astype(jnp.float32)
+        sig_t = l2_t if self.halting and self.halt_criterion in ('l2', 'l2_sigmoid') else kl_t
+        sig_next = jnp.concatenate([sig_t[1:], sig_t[-1:]], axis=0)
+
+        if latent_thresh_head:
+            p = self.variables['params']['halt_linear']
+            h_in = gate_trunk_grad(rms_norm(readout_latent_t, eps=cfg.rms_norm_eps).astype(jnp.float32))
+            log_theta = (
+                math.log(max(self.halt_threshold, _KL_EPS))
+                + p['bias'][0]
+                + self.halt_thresh_mod_max * jnp.tanh((h_in @ p['kernel'])[..., 0])
+            )
+            log_sig = jnp.log(jnp.maximum(sig_next, 0.0) + _KL_EPS)
+            logit = self.halt_thresh_alpha * (log_theta - log_sig)
+            head_t = jnp.where(~nonfinite_t[..., None], jnp.stack([logit, jnp.zeros_like(logit)], axis=-1), 0.0)
+
+        self.sow('intermediates', 'policy_kl_t', kl_t)
+        self.sow('intermediates', 'halt_signal_t', sig_t)
+        min_iters = 1 if T == 1 else self.min_think_iters
+        if not self.halting:
+            c = jnp.full((B,), T, jnp.int32)
+        elif halt_steps is not None:
+            c = jnp.asarray(halt_steps, jnp.int32).reshape(B)
+        elif not sigmoid_head:
+            n, dec = _decision_passes(T, min_iters)
+            thresh = self.halt_threshold if halt_threshold is None else jnp.asarray(halt_threshold, jnp.float32).reshape(1, -1)
+            c = jnp.min(jnp.where(dec & (sig_next < thresh), n, T), axis=0).astype(jnp.int32)
+        else:
+            c = None
+
+        if sigmoid_head and self.halt_q_head:
+            q_in = gate_trunk_grad(rms_norm(readout_latent_t, eps=cfg.rms_norm_eps).astype(jnp.float32))
+
+            def _eval_q(hidden_name, linear_name):
+                h_q = q_in
+                if self.halt_q_mlp:
+                    hp = self.variables['params'][hidden_name]
+                    h_q = jax.nn.gelu(h_q @ hp['kernel'] + hp['bias'])
+                lp = self.variables['params'][linear_name]
+                return h_q @ lp['kernel'] + lp['bias']
+
+            q_t = _eval_q('halt_q_hidden', 'halt_q_linear')
+            self.sow('intermediates', 'halt_q_t', q_t)
+            if self.halt_double_q:
+                q_t2 = _eval_q('halt_q_hidden_2', 'halt_q_linear_2')
+                self.sow('intermediates', 'halt_q_t2', q_t2)
+                q_pol = jnp.minimum(q_t, q_t2)
+            else:
+                q_pol = q_t
+            if self.halt_q_policy:
+                tau_n = self.halt_soft_tau * (self.halt_q_tau_discount ** jnp.arange(T, dtype=jnp.float32))[:, None, None]
+                head_t = jnp.where(~nonfinite_t[..., None], q_pol / tau_n, 0.0)
+
+        if sigmoid_head:
+            c, lp_halt_t = self._halt(head_t, sig_next, halt_key, c, B, T, input_shape[:-1])
+        if self.halting:
+            self.sow('intermediates', 'policy_log_probs_t',
+                     (stable_softmax.log_softmax if self.stable_softmax else jax.nn.log_softmax)(logits_t))
+
+        idx = c - 1
+        sig_c = jnp.take_along_axis(sig_next.T, idx[:, None], axis=-1)[:, 0]
+        logits = jnp.take_along_axis(logits_t, idx[None, :, None], axis=0)[0]
+        if self.policy_param == 'mix':
+            log_w = mix_log_weights(lp_halt_t, c, min_iters)
+            log_w = jax.lax.stop_gradient(log_w) if self.mix_weight_stop_grad else log_w
+            log_pi = (stable_softmax.log_softmax if self.stable_softmax else jax.nn.log_softmax)(logits_t.astype(jnp.float32))
+            logits = jax.nn.logsumexp(log_w[..., None] + log_pi, axis=0)
+        nonfinite = jnp.take_along_axis(nonfinite_t.T, idx[:, None], axis=-1)[:, 0]
+
+        logits = logits.reshape(input_shape[:-1] + (-1,))
+        self.sow('intermediates', 'logits', logits)
+        self.sow('intermediates', 'value', value)
+        self.sow('intermediates', 'latent_residual_t', latent_res_t)
+        self.sow('intermediates', 'readout_latent_t', readout_latent_t)
+
+        reason = jnp.where(c >= T, STOP_ITERATION_CAP, STOP_CONVERGED)
+        reason = jnp.where(nonfinite, STOP_NONFINITE, reason)
+        self.sow('intermediates', 'fp_iterations', c)
+        self.sow('intermediates', 'fp_residual', sig_c)
+        self.sow('intermediates', 'fp_converged', reason == STOP_CONVERGED)
+        self.sow('intermediates', 'fp_stop_reason', reason)
+
+        return (stable_softmax.Categorical if self.stable_softmax else distrax.Categorical)(logits=logits), value
+
+    def _halt(self, head_t, sig_next, halt_key, halt_steps, B, T, batch_shape):
+        self.sow('intermediates', 'halt_log_sig_t', jnp.log(jnp.maximum(sig_next, 0.0) + _KL_EPS))
+        lp_t = (stable_softmax.log_softmax if self.stable_softmax else jax.nn.log_softmax)(head_t)
+        min_iters = 1 if T == 1 else self.min_think_iters
+        lp_c = c_log_probs(lp_t, min_iters)
+        if halt_steps is not None:
+            c = halt_steps
+        elif halt_key is not None:
+            c = sample_c(lp_t, min_iters, halt_key)
+        else:
+            n, dec = _decision_passes(T, min_iters)
+            c = jnp.min(jnp.where(dec & (lp_t[..., 0] >= lp_t[..., 1]), n, T), axis=0).astype(jnp.int32)
+        halt_decision_log_probs = decision_log_probs(lp_t, c, min_iters, self.halt_sg_survival)
+        p_c = jnp.exp(lp_c)
+        self.sow('intermediates', 'halt_path', decision_mask(c, T, min_iters).reshape(batch_shape + (T,)))
+        self.sow('intermediates', 'halt_step_probs', jnp.exp(lp_t))
+        self.sow('intermediates', 'halt_log_prob', jnp.sum(halt_decision_log_probs, axis=0).reshape(batch_shape))
+        self.sow('intermediates', 'halt_decision_log_probs', halt_decision_log_probs.T.reshape(batch_shape + (T,)))
+        self.sow('intermediates', 'halt_entropy', -jnp.sum(p_c * lp_c, axis=0).reshape(batch_shape))
+        self.sow('intermediates', 'halt_expected_c', jnp.sum(p_c * jnp.arange(1, T + 1)[:, None], axis=0).reshape(batch_shape))
+        self.sow('intermediates', 'halt_prob', jnp.exp(lp_t[..., 0]))
+        self.sow('intermediates', 'halt_step_log_probs', lp_t)
+        return c, lp_t

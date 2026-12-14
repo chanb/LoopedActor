@@ -435,4 +435,97 @@ def test_halt_gae_lambda_zero_is_one_step_td():
     np.testing.assert_allclose(np.asarray(adv_td), np.asarray(expected_vs - values), atol=1e-6)
 
 
+def test_sac_halt_losses_is_mse_unbiased_gating_and_double_q():
+    # 1. Exact unbiasedness under action enumeration a ~ pi_c(. | s):
+    #    T = 4, c = 3, A = 3 actions. Pass 1 is gated out (max_a pi_1/pi_3 > rho_max),
+    #    pass 2 passes the state-only gate (max_a pi_2/pi_3 <= rho_max).
+    T, A = 4, 3
+    d, tau, min_iters, rho_max = 0.95, 0.05, 1, 3.0
+    pi_1 = jnp.array([0.80, 0.15, 0.05], dtype=jnp.float32)  # max ratio vs pi_3 is 0.80/0.10 = 8.0 > 3.0 (rejected)
+    pi_2 = jnp.array([0.20, 0.50, 0.30], dtype=jnp.float32)  # max ratio vs pi_3 is 0.20/0.10 = 2.0 <= 3.0 (accepted)
+    pi_3 = jnp.array([0.10, 0.60, 0.30], dtype=jnp.float32)  # acting policy at c = 3
+    pi_4 = jnp.array([0.05, 0.90, 0.05], dtype=jnp.float32)  # pass > c (must be ignored)
+    policy_lp = jnp.log(jnp.stack([pi_1, pi_2, pi_3, pi_4], axis=0))[:, None, :]  # [T, 1, A]
+    r_a = jnp.array([0.2, 1.0, 0.5], dtype=jnp.float32)  # post-halt return for each action a
+    c = jnp.array([3], dtype=jnp.int32)
+    V = jnp.array([0.6], dtype=jnp.float32)
+
+    q_true_2 = float(jnp.sum(pi_2 * r_a))
+    q_true_3 = float(jnp.sum(pi_3 * r_a))
+
+    for disc_center, baseline in ((False, None), (False, V), (True, V)):
+        b_val = 0.0 if baseline is None else float(V[0])
+        q_star_2 = (d ** 1) * q_true_2 - b_val if disc_center else q_true_2 - b_val
+        q_star_3 = (d ** 2) * q_true_3 - b_val if disc_center else q_true_3 - b_val
+        q_t = jnp.array([
+            [[0.123, 0.0]],
+            [[q_star_2, 0.0]],
+            [[q_star_3, 0.0]],
+            [[9.999, 0.0]],
+        ], dtype=jnp.float32)
+        lp_t = jax.nn.log_softmax(q_t / tau, axis=-1)
+
+        # Expected gradient over a ~ pi_3 of q_halt_loss wrt q_t[..., 0] must be 0 at q_star!
+        exp_grad = jnp.zeros_like(q_t)
+        exp_rho = 0.0
+        for a in range(A):
+            G_a = jnp.array([r_a[a] * (d ** 2)], dtype=jnp.float32)  # carries d^(c - 1)
+            act = jnp.array([a], dtype=jnp.int32)
+
+            def halt_loss_fn(q):
+                _, _, m = sac_halt_losses(
+                    q, lp_t, G_a, c, d, tau, min_iters, baseline=baseline, sql=True,
+                    disc_center=disc_center, policy_lp_t=policy_lp, action=act, is_rho_max=rho_max,
+                )
+                return m['halt_q_halt_loss']
+
+            g = jax.grad(halt_loss_fn)(q_t)
+            _, _, m = sac_halt_losses(
+                q_t, lp_t, G_a, c, d, tau, min_iters, baseline=baseline, sql=True,
+                disc_center=disc_center, policy_lp_t=policy_lp, action=act, is_rho_max=rho_max,
+            )
+            # Pass 1 was rejected by state-only gate (even for a=1 where rho=0.15/0.60=0.25 <= 3.0!).
+            assert float(g[0, 0, 0]) == 0.0
+            # Pass 4 (> c) has strictly zero gradient (zero lookahead).
+            assert float(g[3, 0, 0]) == 0.0
+            assert float(m['halt_is_accept_rate']) == 0.5  # 1 of 2 pre-c passes accepted
+            exp_grad = exp_grad + pi_3[a] * g
+            exp_rho = exp_rho + float(pi_3[a]) * float(m['halt_is_rho_mean'])
+
+        np.testing.assert_allclose(float(exp_grad[1, 0, 0]), 0.0, atol=1e-6)
+        np.testing.assert_allclose(float(exp_grad[2, 0, 0]), 0.0, atol=1e-6)
+        np.testing.assert_allclose(exp_rho, 1.0, atol=1e-6)
+
+    # 2. Zero gradient leakage into policy_lp_t and Clipped Double-Q batch split check.
+    q1 = jnp.ones((T, 2, 2), dtype=jnp.float32) * 0.3
+    q2 = jnp.ones((T, 2, 2), dtype=jnp.float32) * 0.5
+    lp2 = jax.nn.log_softmax(jnp.minimum(q1, q2) / tau, axis=-1)
+    policy_lp_2 = jnp.broadcast_to(policy_lp, (T, 2, A))
+    G2 = jnp.array([0.8, 0.9], dtype=jnp.float32)
+    c2 = jnp.array([3, 3], dtype=jnp.int32)
+    act2 = jnp.array([1, 2], dtype=jnp.int32)
+
+    g_plp = jax.grad(
+        lambda plp: sac_halt_losses(
+            q1, lp2, G2, c2, d, tau, min_iters, sql=True, q_t2=q2,
+            policy_lp_t=plp, action=act2, is_rho_max=rho_max,
+        )[1]
+    )(policy_lp_2)
+    assert np.all(np.asarray(g_plp) == 0.0)
+
+    g_q1, g_q2 = jax.grad(
+        lambda a, b: sac_halt_losses(
+            a, lp2, G2, c2, d, tau, min_iters, sql=True, q_t2=b,
+            policy_lp_t=policy_lp_2, action=act2, is_rho_max=rho_max,
+        )[1],
+        argnums=(0, 1),
+    )(q1, q2)
+    # q1 trains only on even batch idx (0), q2 only on odd batch idx (1).
+    assert np.all(np.asarray(g_q1[:, 1, 0]) == 0.0)
+    assert np.all(np.asarray(g_q2[:, 0, 0]) == 0.0)
+    assert float(g_q1[1, 0, 0]) != 0.0 and float(g_q1[2, 0, 0]) != 0.0  # pass 2 (IS) + pass 3 (on-policy)
+    assert float(g_q2[1, 1, 0]) != 0.0 and float(g_q2[2, 1, 0]) != 0.0
+
+
+
 
