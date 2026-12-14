@@ -163,3 +163,28 @@ def test_muon_labels_routing():
     # Per critic layer: qkv_proj, o_proj, up_proj, down_proj = 4 kernels
     # For num_layers=2: (8 + 4) * 2 = 24 Muon matrices
     assert len(muon_paths) == 24, f"Expected 24 Muon kernels for L=2, got {len(muon_paths)}: {muon_paths}"
+
+
+def test_cell_v_rope_encodes_spatial_position():
+    """With cell_rope=True and cell_pos_embed=False, cell_v at the agent cell must vary with (r, c)."""
+    from models.reg_mem_halt import encode_cell_kv
+
+    key = jax.random.PRNGKey(99)
+    obs1 = _make_maze_obs(key, B=1, m=5, n=5, active_k=5)
+    # Move agent from (0, 0) to (2, 3) with identical walls/goal/valid_mask
+    p2 = obs1.reshape(1, 5, 5, 4).at[:, 0, 0, 1].set(0.0).at[:, 2, 3, 1].set(1.0)
+    obs2 = p2.reshape(1, 5 * 5 * 4)
+
+    model = _make_model(num_layers=1, cell_rope=True, cell_pos_embed=False)
+    params = model.init(key, obs1)['params']
+    cfg = model.config
+
+    c1 = obs1.reshape(1, 25, 4) @ params['cell_projection']['kernel'] + params['cell_projection']['bias']
+    c2 = obs2.reshape(1, 25, 4) @ params['cell_projection']['kernel'] + params['cell_projection']['bias']
+    _, cv1 = encode_cell_kv(params['core'], c1, (5, 5), cfg, rope=True)
+    _, cv2 = encode_cell_kv(params['core'], c2, (5, 5), cfg, rope=True)
+
+    v_agent_00 = cv1[0, 0, 0]       # cell (0, 0)
+    v_agent_23 = cv2[0, 0, 2 * 5 + 3]  # cell (2, 3)
+    assert float(jnp.linalg.norm(v_agent_00 - v_agent_23)) > 1e-2
+

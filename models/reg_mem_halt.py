@@ -5,7 +5,7 @@ Overview (N registers, C = max_think_iters compute passes, L = num_layers):
   Pre-loop (computed once per decision):
     - Cell tokens `cells = cell_projection(obs_cells)` [B, P, H] (+ optional `cell_pos_embed`).
     - For each layer l = 0..L-1, project `rms_norm(cells)` to static cell K/V [B, P, nh, hd]
-      (applying 2-D RoPE to cell keys if `cell_rope=True`).
+      (applying 2-D RoPE to both cell keys and cell values if `cell_rope=True`).
     - Preallocate per-layer compute KV cache `mem_k, mem_v` [L, B, S, nh, hd], with optional
       static `<NULL>` slot at index 0 (learned `null_k`, fixed `v_null = 0`).
     - Initialize registers `x^(0)` to learned `reg_init` [N, H].
@@ -178,19 +178,23 @@ def encode_cell_kv(core_p, cells, grid_shape, cfg: FPRMConfig, rope: bool = Fals
         kv = (cells_norm @ w_kv).reshape(B, P, 2 * nh, hd)
         ck, cv = jnp.split(kv, 2, axis=-2)
         if rope:
-            ck = rope_2d(ck, grid_shape, P)
+            ck, cv = rope_2d(ck, grid_shape, P), rope_2d(cv, grid_shape, P)
         ks.append(ck)
         vs.append(cv)
     return jnp.stack(ks, axis=0), jnp.stack(vs, axis=0)
 
 
-def reg_mem_step(core_p, x_reg, reg_init, cell_k, cell_v, cell_mask, mem_k, mem_v, mem_valid, cfg: FPRMConfig):
+def reg_mem_step(
+    core_p, x_reg, reg_init, cell_k, cell_v, cell_mask, mem_k, mem_v, mem_valid, cfg: FPRMConfig,
+    return_attn: bool = False,
+):
     """One recurrent step over N registers attending to themselves and cross-attending to [cells, mem].
 
     x_reg: [B, N, H] (fp32); reg_init: [B, N, H] (fp32);
     cell_k, cell_v: [L, B, P, nh, hd] (cdt); cell_mask: optional [B, P] bool;
     mem_k, mem_v: [L, B, S, nh, hd] (cdt); mem_valid: [S] bool.
-    Returns (x_next [B, N, H] fp32, (yk_stack, yv_stack) each [L, B, N, nh, hd] cdt).
+    Returns (x_next [B, N, H] fp32, (yk_stack, yv_stack) each [L, B, N, nh, hd] cdt),
+    or (..., (sa_probs [L, B, nh, N, N], ca_probs [L, B, nh, N, P+S])) when return_attn=True.
     """
     B, N, H = x_reg.shape
     nh = cfg.num_heads
@@ -211,6 +215,7 @@ def reg_mem_step(core_p, x_reg, reg_init, cell_k, cell_v, cell_mask, mem_k, mem_
         cross_key_mask = jnp.concatenate([jnp.ones((P,), bool), mem_valid])[None, None, None, :]  # [1, 1, 1, P + S]
 
     yk_list, yv_list = [], []
+    sa_list, ca_list = [], []
     for i in range(cfg.num_layers):
         p = core_p[f'block_{i}']
 
@@ -221,6 +226,8 @@ def reg_mem_step(core_p, x_reg, reg_init, cell_k, cell_v, cell_mask, mem_k, mem_
         if cfg.ssmax:
             sa_logits = sa_logits * ssmax_scale(sa['ssmax_s'], self_mask)
         sa_probs = jax.nn.softmax(sa_logits, axis=-1).astype(h.dtype)
+        if return_attn:
+            sa_list.append(sa_probs.astype(jnp.float32))
         sa_out = jnp.einsum('bhqk,bkhd->bqhd', sa_probs, v)
         if cfg.xsa:
             sa_out = exclusive_self_attention(sa_out, v)
@@ -237,6 +244,8 @@ def reg_mem_step(core_p, x_reg, reg_init, cell_k, cell_v, cell_mask, mem_k, mem_
             ca_logits = ca_logits * ssmax_scale(ca['ssmax_s'], cross_key_mask)
         ca_logits = jnp.where(cross_key_mask, ca_logits, -jnp.inf)
         ca_probs = jax.nn.softmax(ca_logits, axis=-1).astype(h.dtype)
+        if return_attn:
+            ca_list.append(ca_probs.astype(jnp.float32))
         ca_out = jnp.einsum('bhqk,bkhd->bqhd', ca_probs, all_v)
         ca_out = ca_out.reshape(B, N, H) @ ca['o_proj']['kernel'].astype(h.dtype)
         h = a1 * h + b1 * ca_out
@@ -251,7 +260,10 @@ def reg_mem_step(core_p, x_reg, reg_init, cell_k, cell_v, cell_mask, mem_k, mem_
         yk_list.append(yk)
         yv_list.append(yv)
 
-    return h.astype(x_reg.dtype), (jnp.stack(yk_list, axis=0), jnp.stack(yv_list, axis=0))
+    kv_out = (jnp.stack(yk_list, axis=0), jnp.stack(yv_list, axis=0))
+    if return_attn:
+        return h.astype(x_reg.dtype), kv_out, (jnp.stack(sa_list, axis=0), jnp.stack(ca_list, axis=0))
+    return h.astype(x_reg.dtype), kv_out
 
 
 # ---------------------------------------------------------------------------
