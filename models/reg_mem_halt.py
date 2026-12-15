@@ -179,6 +179,7 @@ def encode_cell_kv(core_p, cells, grid_shape, cfg: FPRMConfig, rope: bool = Fals
         ck, cv = jnp.split(kv, 2, axis=-2)
         if rope:
             ck, cv = rope_2d(ck, grid_shape, P), rope_2d(cv, grid_shape, P)
+            # ck = rope_2d(ck, grid_shape, P)
         ks.append(ck)
         vs.append(cv)
     return jnp.stack(ks, axis=0), jnp.stack(vs, axis=0)
@@ -310,6 +311,8 @@ class RegMemHaltActorValue(nn.Module):
     has_cell_mask: bool = False
     remat: bool = True
     null_mem_token: bool = False
+    reg_norm: bool = False         # apply rms_norm to carried registers x^(c+1) at the end of each pass
+    reg_cell_conv: bool = False    # add residual 3x3 SAME Conv + GELU on masked cell grid before encode_cell_kv
     tokenizer: str = 'cell'
     tokenizer_conv_features: int = 64
 
@@ -343,6 +346,9 @@ class RegMemHaltActorValue(nn.Module):
 
         check_tokenizer(self.tokenizer, self.action_head, self.obs_channels)
         self.cell_projection = nn.Dense(H)
+        if self.reg_cell_conv:
+            assert self.tokenizer == 'cell', 'reg_cell_conv needs tokenizer=cell'
+            self.cell_conv = nn.Conv(H, (3, 3), padding='SAME', name='cell_conv')
         if self.tokenizer != 'cell':
             self.obs_tokenizer = ObsTokenizer(
                 self.tokenizer, self.m, self.n, self.obs_channels, H, self.tokenizer_conv_features,
@@ -395,10 +401,15 @@ class RegMemHaltActorValue(nn.Module):
 
         cell_mask = None
         if self.tokenizer == 'cell':
-            cells = self.cell_projection(tokenize(x_flat, self.m, self.n, self.obs_channels))
+            cell_feats = tokenize(x_flat, self.m, self.n, self.obs_channels)
+            cells = self.cell_projection(cell_feats)
             if self.has_cell_mask:
                 assert self.obs_channels > 0, 'has_cell_mask requires obs_channels > 0'
                 cell_mask = tokenize(raw_x_flat, self.m, self.n, self.obs_channels)[..., -1] > 0.5  # [B, P]
+            if self.reg_cell_conv:
+                conv_in = jnp.where(cell_mask[..., None], cell_feats, 0.0) if cell_mask is not None else cell_feats
+                conv_out = jax.nn.gelu(self.cell_conv(conv_in.reshape(B, self.m, self.n, -1)))
+                cells = cells + conv_out.reshape(B, self.m * self.n, H)
             if self.cell_pos_embed:
                 cells = cells + self.cell_pos.astype(cells.dtype)
         else:
@@ -470,6 +481,8 @@ class RegMemHaltActorValue(nn.Module):
             logits = rms_norm(h_readout, eps=cfg.rms_norm_eps) @ actor_p['kernel'] + actor_p['bias']
             finite = jnp.all(jnp.isfinite(logits), axis=-1) & jnp.all(jnp.isfinite(x_next), axis=(-2, -1))
             x_next = jnp.where(finite[:, None, None], x_next, x_reg)
+            if self.reg_norm:
+                x_next = rms_norm(x_next, eps=cfg.rms_norm_eps)
             logits = jnp.where(finite[:, None], logits, logits_prev)
             h_prev = x_reg[:, 0]
             h_new = x_next[:, 0]

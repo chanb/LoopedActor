@@ -188,3 +188,51 @@ def test_cell_v_rope_encodes_spatial_position():
     v_agent_23 = cv2[0, 0, 2 * 5 + 3]  # cell (2, 3)
     assert float(jnp.linalg.norm(v_agent_00 - v_agent_23)) > 1e-2
 
+
+def test_reg_norm_and_reg_cell_conv():
+    """Verify reg_norm keeps unit RMS across passes, reg_cell_conv preserves cell_mask invariance & Adam routing,
+    and analyze_reg_mem_attention matches the model forward pass."""
+    from exp.analyze_reg_mem_attention import infer_model_spec, run_reg_mem_with_attn
+
+    key = jax.random.PRNGKey(2026)
+    obs = _make_maze_obs(key, B=3, m=5, n=5, active_k=3)
+    cfg = FPRMConfig(
+        d_model=32, num_heads=4, num_layers=1, expansion=4.0, mlp_round_to=32,
+        residual_scaling=False, xsa=True, ssmax=True, compute_dtype='float32',
+    )
+    model = _make_model(
+        m=5, n=5, config=cfg, max_think_iters=4, halting=True,
+        reg_norm=True, reg_cell_conv=True,
+    )
+    params = model.init(key, obs)
+
+    # 1. cell_conv must route to 'adam' (not 'muon')
+    labels = muon_labels(params)
+    assert labels['params']['cell_conv']['kernel'] == 'adam'
+    assert labels['params']['cell_conv']['bias'] == 'adam'
+
+    # 2. Forward + unit-RMS check on readout_latent_t across all 4 passes
+    (dist, val), inter = model.apply(params, obs, halt_steps=jnp.array([4, 4, 4]), mutable=['intermediates'])
+    ro = inter['intermediates']['readout_latent_t'][0]  # [T, B, H]
+    rms = jnp.sqrt(jnp.mean(ro ** 2, axis=-1))
+    np.testing.assert_allclose(rms, jnp.ones_like(rms), atol=1e-4)
+
+    # 3. Strict cell_mask invariance even with 3x3 cell_conv enabled
+    planes = obs.reshape(3, 5, 5, 4)
+    pad = (jnp.arange(5)[:, None] >= 3) | (jnp.arange(5)[None, :] >= 3)
+    planes_mut = planes.at[:, :, :, 0].set(jnp.where(pad[None], 1.0 - planes[:, :, :, 0], planes[:, :, :, 0]))
+    planes_mut = planes_mut.at[:, :, :, 1].set(jnp.where(pad[None], 1.0, planes[:, :, :, 1]))
+    obs_mut = planes_mut.reshape(3, 5 * 5 * 4)
+    (dist_mut, _), _ = model.apply(params, obs_mut, halt_steps=jnp.array([4, 4, 4]), mutable=['intermediates'])
+    np.testing.assert_allclose(dist.logits, dist_mut.logits, atol=1e-5)
+
+    # 4. analyze_reg_mem_attention matches model logits when both flags are active
+    spec = infer_model_spec(params)
+    assert spec['reg_cell_conv'] is True
+    logits_t, _, _, _ = run_reg_mem_with_attn(
+        params, None, obs, spec, 5, 5, 4,
+        cell_rope=True, xsa=True, compute_dtype='float32', reg_norm=True,
+    )
+    np.testing.assert_allclose(logits_t[-1], inter['intermediates']['logits'][0], atol=1e-5)
+
+

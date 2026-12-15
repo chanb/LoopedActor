@@ -125,6 +125,8 @@ class Args:
     # 'multi_block'  — num_blocks FPRM cores without weight tying (~num_blocks x params)
     architecture: str = 'fprm_mem'
     num_registers: int = 8                # reg_mem: number of learned register tokens x_{1:N}
+    reg_norm: bool = False                # reg_mem: apply rms_norm to carried registers x^(c+1) after each pass
+    reg_cell_conv: bool = False           # reg_mem: add residual 3x3 SAME Conv + GELU on masked cell grid before encode_cell_kv
     num_blocks: int = 8                   # blocks of the multi_block baseline
     # observation tokenization (all architectures): 'cell' = one token per grid cell from its channels +
     # geometry; 'flat' = one token per observation dimension; 'conv' = 3x3 conv, one token per output channel
@@ -771,6 +773,8 @@ def main(args: Args):
             tokenizer=args.tokenizer,
             tokenizer_conv_features=args.tokenizer_conv_features,
             null_mem_token=args.null_mem_token,
+            reg_norm=args.reg_norm,
+            reg_cell_conv=args.reg_cell_conv,
         )
     elif args.architecture in ('single_block', 'multi_block'):
         actor_critic_network = TransformerActorValue(
