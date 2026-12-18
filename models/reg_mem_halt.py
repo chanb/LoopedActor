@@ -46,6 +46,7 @@ from models.fprm import (
     exclusive_self_attention,
     mlp_hidden_dim,
     rms_norm,
+    round_up_to_multiple,
     ssmax_scale,
     trunc_normal_init,
 )
@@ -84,70 +85,165 @@ def _reg_residual_scales(params, cfg: FPRMConfig):
     return a1, b1, a2, b2
 
 
+def _check_strat_dims(cfg: FPRMConfig, strat_type_dim: int, cell_rope: bool = False):
+    """Validate STRAT Type/Value subspace partition dims when strat_type_dim > 0."""
+    if strat_type_dim == 0:
+        return
+    H = cfg.d_model
+    nh = cfg.num_heads
+    assert 0 < strat_type_dim < H, f"strat_type_dim must satisfy 0 < d_T < d_model ({H}), got {strat_type_dim}"
+    d_V = H - strat_type_dim
+    assert strat_type_dim % nh == 0 and d_V % nh == 0, (
+        f"strat_type_dim ({strat_type_dim}) and d_V ({d_V}) must be divisible by num_heads ({nh})"
+    )
+    if cell_rope:
+        assert (strat_type_dim // nh) % 4 == 0 and (d_V // nh) % 4 == 0, (
+            f"cell_rope=True requires per-head Type dim ({strat_type_dim // nh}) and "
+            f"Value dim ({d_V // nh}) to be divisible by 4"
+        )
+
+
+def _strat_rms_norm(x, strat_type_dim: int, eps: float):
+    """RMSNorm; when strat_type_dim > 0, normalize Type [..., :d_T] and Value [..., d_T:] independently."""
+    if strat_type_dim == 0:
+        return rms_norm(x, eps)
+    return jnp.concatenate(
+        [rms_norm(x[..., :strat_type_dim], eps), rms_norm(x[..., strat_type_dim:], eps)],
+        axis=-1,
+    )
+
+
+def _split_scale(s, d_T: int):
+    """Split a per-channel residual scale [H] into ([d_T], [d_V]), or pass a scalar through."""
+    if isinstance(s, float):
+        return s, s
+    return s[:d_T], s[d_T:]
+
+
 class RegMemSelfAttn(nn.Module):
-    """Bias-free multi-head self-attention over the N register tokens."""
+    """Bias-free multi-head self-attention over the N register tokens (standard or STRAT-partitioned)."""
     config: FPRMConfig
+    strat_type_dim: int = 0
 
     @nn.compact
     def __call__(self, x):
         cfg = self.config
         H = cfg.d_model
         cdt = jnp.dtype(cfg.compute_dtype)
-        _ = nn.Dense(3 * H, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(H)), dtype=cdt, name='qkv_proj')(x)
+        d_T = self.strat_type_dim
+        if d_T == 0:
+            _ = nn.Dense(3 * H, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(H)), dtype=cdt, name='qkv_proj')(x)
+            if cfg.ssmax:
+                _ = self.param('ssmax_s', nn.initializers.constant(SSMAX_INIT), (cfg.num_heads,))
+            return nn.Dense(H, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(H)), dtype=cdt, name='o_proj')(x)
+        d_V = H - d_T
+        x_t, x_v = x[..., :d_T], x[..., d_T:]
+        _ = nn.Dense(3 * d_T, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(d_T)), dtype=cdt, name='qkv_t_proj')(x_t)
+        _ = nn.Dense(d_V, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(d_V)), dtype=cdt, name='v_v_proj')(x_v)
         if cfg.ssmax:
             _ = self.param('ssmax_s', nn.initializers.constant(SSMAX_INIT), (cfg.num_heads,))
-        return nn.Dense(H, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(H)), dtype=cdt, name='o_proj')(x)
+        ot = nn.Dense(d_T, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(d_T)), dtype=cdt, name='o_t_proj')(x_t)
+        ov = nn.Dense(d_V, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(d_V)), dtype=cdt, name='o_v_proj')(x_v)
+        return jnp.concatenate([ot, ov], axis=-1)
 
 
 class RegMemCrossAttn(nn.Module):
-    """Bias-free cross-attention: register queries attending to cell + compute KV cache."""
+    """Bias-free cross-attention: register queries attending to cell + compute KV cache (standard or STRAT)."""
     config: FPRMConfig
+    strat_type_dim: int = 0
 
     @nn.compact
     def __call__(self, x, cells):
         cfg = self.config
         H = cfg.d_model
         cdt = jnp.dtype(cfg.compute_dtype)
-        _ = nn.Dense(H, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(H)), dtype=cdt, name='q_proj')(x)
-        _ = nn.Dense(2 * H, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(H)), dtype=cdt, name='cell_kv_proj')(cells)
+        d_T = self.strat_type_dim
+        if d_T == 0:
+            _ = nn.Dense(H, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(H)), dtype=cdt, name='q_proj')(x)
+            _ = nn.Dense(2 * H, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(H)), dtype=cdt, name='cell_kv_proj')(cells)
+            if cfg.ssmax:
+                _ = self.param('ssmax_s', nn.initializers.constant(SSMAX_INIT), (cfg.num_heads,))
+            return nn.Dense(H, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(H)), dtype=cdt, name='o_proj')(x)
+        d_V = H - d_T
+        x_t, x_v = x[..., :d_T], x[..., d_T:]
+        _ = nn.Dense(d_T, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(d_T)), dtype=cdt, name='q_proj')(x_t)
+        _ = nn.Dense(d_T, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(H)), dtype=cdt, name='cell_k_proj')(cells)
+        _ = nn.Dense(d_T, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(H)), dtype=cdt, name='cell_vt_proj')(cells)
+        _ = nn.Dense(d_V, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(H)), dtype=cdt, name='cell_vv_proj')(cells)
         if cfg.ssmax:
             _ = self.param('ssmax_s', nn.initializers.constant(SSMAX_INIT), (cfg.num_heads,))
-        return nn.Dense(H, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(H)), dtype=cdt, name='o_proj')(x)
+        ot = nn.Dense(d_T, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(d_T)), dtype=cdt, name='o_t_proj')(x_t)
+        ov = nn.Dense(d_V, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(d_V)), dtype=cdt, name='o_v_proj')(x_v)
+        return jnp.concatenate([ot, ov], axis=-1)
 
 
 class RegMemMLP(nn.Module):
-    """Bias-free GELU MLP ('up_proj' + 'down_proj')."""
+    """GELU MLP (standard) or STRAT partitioned MLP (Type GELU MLP + Type-gated Value Sigmoid-GLU)."""
     config: FPRMConfig
+    strat_type_dim: int = 0
+    strat_v2t: bool = True
 
     @nn.compact
     def __call__(self, x):
         cfg = self.config
         H = cfg.d_model
-        inter = mlp_hidden_dim(cfg)
         cdt = jnp.dtype(cfg.compute_dtype)
-        y = nn.Dense(inter, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(H)), dtype=cdt, name='up_proj')(x)
-        return nn.Dense(H, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(inter)), dtype=cdt, name='down_proj')(y)
+        d_T = self.strat_type_dim
+        if d_T == 0:
+            inter = mlp_hidden_dim(cfg)
+            y = nn.Dense(inter, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(H)), dtype=cdt, name='up_proj')(x)
+            return nn.Dense(H, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(inter)), dtype=cdt, name='down_proj')(y)
+        d_V = H - d_T
+        x_t, x_v = x[..., :d_T], x[..., d_T:]
+        inter_t = round_up_to_multiple(round(cfg.expansion * d_T), cfg.mlp_round_to)
+        inter_v = round_up_to_multiple(round(cfg.expansion * d_V), cfg.mlp_round_to)
+        if self.strat_v2t:
+            v_sum = nn.Dense(d_T, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(d_V)), dtype=cdt, name='v2t_proj')(x_v)
+            t_in = jnp.concatenate([x_t, v_sum], axis=-1)
+            t_in_dim = 2 * d_T
+        else:
+            t_in = x_t
+            t_in_dim = d_T
+        yt = nn.Dense(inter_t, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(t_in_dim)), dtype=cdt, name='t_up_proj')(t_in)
+        ot = nn.Dense(d_T, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(inter_t)), dtype=cdt, name='t_down_proj')(yt)
+        g = nn.Dense(
+            inter_v, use_bias=True, kernel_init=trunc_normal_init(1.0 / math.sqrt(d_T)),
+            bias_init=nn.initializers.zeros, dtype=cdt, name='v_gate_proj',
+        )(x_t)
+        u = nn.Dense(inter_v, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(d_V)), dtype=cdt, name='v_val_proj')(x_v)
+        ov = nn.Dense(d_V, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(inter_v)), dtype=cdt, name='v_down_proj')(g * u)
+        return jnp.concatenate([ot, ov], axis=-1)
 
 
 class RegMemBlock(nn.Module):
     """Parameter container for one layer: Self-Attn + Cross-Attn + MLP + dedicated KV write head."""
     config: FPRMConfig
+    strat_type_dim: int = 0
+    strat_v2t: bool = True
 
     @nn.compact
     def __call__(self, x, cells):
         cfg = self.config
         H = cfg.d_model
         cdt = jnp.dtype(cfg.compute_dtype)
-        _ = RegMemSelfAttn(cfg, name='self_attn')(x)
-        _ = RegMemCrossAttn(cfg, name='cross_attn')(x, cells)
-        _ = RegMemMLP(cfg, name='mlp')(x)
-        _ = nn.Dense(2 * H, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(H)), dtype=cdt, name='write_kv')(x)
+        d_T = self.strat_type_dim
+        _ = RegMemSelfAttn(cfg, strat_type_dim=d_T, name='self_attn')(x)
+        _ = RegMemCrossAttn(cfg, strat_type_dim=d_T, name='cross_attn')(x, cells)
+        _ = RegMemMLP(cfg, strat_type_dim=d_T, strat_v2t=self.strat_v2t, name='mlp')(x)
+        if d_T == 0:
+            _ = nn.Dense(2 * H, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(H)), dtype=cdt, name='write_kv')(x)
+        else:
+            d_V = H - d_T
+            _ = nn.Dense(2 * d_T, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(d_T)), dtype=cdt, name='write_kt_proj')(x[..., :d_T])
+            _ = nn.Dense(d_V, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(d_V)), dtype=cdt, name='write_vv_proj')(x[..., d_T:])
         return x
 
 
 class RegMemCore(nn.Module):
     """Parameter container for the weight-tied register-memory core (routed to Muon via `core`)."""
     config: FPRMConfig
+    strat_type_dim: int = 0
+    strat_v2t: bool = True
 
     @nn.compact
     def __call__(self, x, cells):
@@ -157,7 +253,7 @@ class RegMemCore(nn.Module):
             _ = self.param('alpha_1_logit', nn.initializers.constant(_logit(cfg.alpha_1_init)), (H,))
             _ = self.param('alpha_2_logit', nn.initializers.constant(_logit(cfg.alpha_2_init)), (H,))
         for i in range(cfg.num_layers):
-            x = RegMemBlock(cfg, name=f'block_{i}')(x, cells)
+            x = RegMemBlock(cfg, strat_type_dim=self.strat_type_dim, strat_v2t=self.strat_v2t, name=f'block_{i}')(x, cells)
         return x
 
 
@@ -165,36 +261,55 @@ class RegMemCore(nn.Module):
 # Functional pre-loop cell KV encoder & per-step register recurrence
 # ---------------------------------------------------------------------------
 
-def encode_cell_kv(core_p, cells, grid_shape, cfg: FPRMConfig, rope: bool = False):
-    """Project static cell tokens once into per-layer K/V tensors [L, B, P, nh, hd] in compute_dtype."""
+def encode_cell_kv(core_p, cells, grid_shape, cfg: FPRMConfig, rope: bool = False, strat_type_dim: int = 0):
+    """Project static cell tokens once into per-layer K/V tensors in compute_dtype.
+
+    Standard (`strat_type_dim == 0`): cell_k, cell_v each [L, B, P, nh, hd].
+    STRAT (`strat_type_dim > 0`):     cell_k [L, B, P, nh, hd_T], cell_v [L, B, P, nh, hd_T + hd_V].
+    """
     B, P, H = cells.shape
     nh = cfg.num_heads
     hd = H // nh
     cdt = jnp.dtype(cfg.compute_dtype)
     cells_norm = rms_norm(cells, cfg.rms_norm_eps).astype(cdt)
     ks, vs = [], []
-    for i in range(cfg.num_layers):
-        w_kv = core_p[f'block_{i}']['cross_attn']['cell_kv_proj']['kernel'].astype(cdt)
-        kv = (cells_norm @ w_kv).reshape(B, P, 2 * nh, hd)
-        ck, cv = jnp.split(kv, 2, axis=-2)
-        if rope:
-            ck, cv = rope_2d(ck, grid_shape, P), rope_2d(cv, grid_shape, P)
-            # ck = rope_2d(ck, grid_shape, P)
-        ks.append(ck)
-        vs.append(cv)
+    if strat_type_dim == 0:
+        for i in range(cfg.num_layers):
+            w_kv = core_p[f'block_{i}']['cross_attn']['cell_kv_proj']['kernel'].astype(cdt)
+            kv = (cells_norm @ w_kv).reshape(B, P, 2 * nh, hd)
+            ck, cv = jnp.split(kv, 2, axis=-2)
+            if rope:
+                ck, cv = rope_2d(ck, grid_shape, P), rope_2d(cv, grid_shape, P)
+            ks.append(ck)
+            vs.append(cv)
+    else:
+        hd_t = strat_type_dim // nh
+        hd_v = (H - strat_type_dim) // nh
+        for i in range(cfg.num_layers):
+            ca = core_p[f'block_{i}']['cross_attn']
+            ck = (cells_norm @ ca['cell_k_proj']['kernel'].astype(cdt)).reshape(B, P, nh, hd_t)
+            cvt = (cells_norm @ ca['cell_vt_proj']['kernel'].astype(cdt)).reshape(B, P, nh, hd_t)
+            cvv = (cells_norm @ ca['cell_vv_proj']['kernel'].astype(cdt)).reshape(B, P, nh, hd_v)
+            if rope:
+                ck = rope_2d(ck, grid_shape, P)
+                cvt = rope_2d(cvt, grid_shape, P)
+                cvv = rope_2d(cvv, grid_shape, P)
+            cv = jnp.concatenate([cvt, cvv], axis=-1)
+            ks.append(ck)
+            vs.append(cv)
     return jnp.stack(ks, axis=0), jnp.stack(vs, axis=0)
 
 
 def reg_mem_step(
     core_p, x_reg, reg_init, cell_k, cell_v, cell_mask, mem_k, mem_v, mem_valid, cfg: FPRMConfig,
-    return_attn: bool = False,
+    return_attn: bool = False, strat_type_dim: int = 0, strat_v2t: bool = True,
 ):
     """One recurrent step over N registers attending to themselves and cross-attending to [cells, mem].
 
     x_reg: [B, N, H] (fp32); reg_init: [B, N, H] (fp32);
-    cell_k, cell_v: [L, B, P, nh, hd] (cdt); cell_mask: optional [B, P] bool;
-    mem_k, mem_v: [L, B, S, nh, hd] (cdt); mem_valid: [S] bool.
-    Returns (x_next [B, N, H] fp32, (yk_stack, yv_stack) each [L, B, N, nh, hd] cdt),
+    cell_k: [L, B, P, nh, key_hd] (cdt); cell_v: [L, B, P, nh, hd] (cdt); cell_mask: optional [B, P] bool;
+    mem_k: [L, B, S, nh, key_hd] (cdt); mem_v: [L, B, S, nh, hd] (cdt); mem_valid: [S] bool.
+    Returns (x_next [B, N, H] fp32, (yk_stack, yv_stack)),
     or (..., (sa_probs [L, B, nh, N, N], ca_probs [L, B, nh, N, P+S])) when return_attn=True.
     """
     B, N, H = x_reg.shape
@@ -207,7 +322,6 @@ def reg_mem_step(
     mixed = a2 * x_reg + b2 * reg_init if cfg.residual_scaling else x_reg
     h, a1, b1 = _mixed_precision_input(mixed, a1, b1, cfg)
 
-    scale = 1.0 / (math.sqrt(hd) * cfg.softmax_temp)
     self_mask = jnp.ones((1, 1, 1, N), bool)
     if cell_mask is not None:
         key_valid = jnp.concatenate([cell_mask, jnp.broadcast_to(mem_valid[None, :], (B, S))], axis=1)
@@ -217,49 +331,135 @@ def reg_mem_step(
 
     yk_list, yv_list = [], []
     sa_list, ca_list = [], []
-    for i in range(cfg.num_layers):
-        p = core_p[f'block_{i}']
 
-        # 1. Self-Attention over N registers
-        sa = p['self_attn']
-        q, k, v = _qkv(sa, rms_norm(h, cfg.rms_norm_eps), cfg)  # [B, N, nh, hd]
-        sa_logits = (jnp.einsum('bqhd,bkhd->bhqk', q, k) * scale).astype(jnp.float32)
-        if cfg.ssmax:
-            sa_logits = sa_logits * ssmax_scale(sa['ssmax_s'], self_mask)
-        sa_probs = jax.nn.softmax(sa_logits, axis=-1).astype(h.dtype)
-        if return_attn:
-            sa_list.append(sa_probs.astype(jnp.float32))
-        sa_out = jnp.einsum('bhqk,bkhd->bqhd', sa_probs, v)
-        if cfg.xsa:
-            sa_out = exclusive_self_attention(sa_out, v)
-        sa_out = sa_out.reshape(B, N, H) @ sa['o_proj']['kernel'].astype(h.dtype)
-        h = a1 * h + b1 * sa_out
+    if strat_type_dim == 0:
+        scale = 1.0 / (math.sqrt(hd) * cfg.softmax_temp)
+        for i in range(cfg.num_layers):
+            p = core_p[f'block_{i}']
 
-        # 2. Cross-Attention: queries = registers, keys/values = [static cells, compute KV cache]
-        ca = p['cross_attn']
-        cq = (rms_norm(h, cfg.rms_norm_eps).astype(h.dtype) @ ca['q_proj']['kernel'].astype(h.dtype)).reshape(B, N, nh, hd)
-        all_k = jnp.concatenate([cell_k[i], mem_k[i]], axis=1)  # [B, P + S, nh, hd]
-        all_v = jnp.concatenate([cell_v[i], mem_v[i]], axis=1)  # [B, P + S, nh, hd]
-        ca_logits = (jnp.einsum('bqhd,bkhd->bhqk', cq, all_k) * scale).astype(jnp.float32)
-        if cfg.ssmax:
-            ca_logits = ca_logits * ssmax_scale(ca['ssmax_s'], cross_key_mask)
-        ca_logits = jnp.where(cross_key_mask, ca_logits, -jnp.inf)
-        ca_probs = jax.nn.softmax(ca_logits, axis=-1).astype(h.dtype)
-        if return_attn:
-            ca_list.append(ca_probs.astype(jnp.float32))
-        ca_out = jnp.einsum('bhqk,bkhd->bqhd', ca_probs, all_v)
-        ca_out = ca_out.reshape(B, N, H) @ ca['o_proj']['kernel'].astype(h.dtype)
-        h = a1 * h + b1 * ca_out
+            # 1. Self-Attention over N registers
+            sa = p['self_attn']
+            q, k, v = _qkv(sa, rms_norm(h, cfg.rms_norm_eps), cfg)  # [B, N, nh, hd]
+            sa_logits = (jnp.einsum('bqhd,bkhd->bhqk', q, k) * scale).astype(jnp.float32)
+            if cfg.ssmax:
+                sa_logits = sa_logits * ssmax_scale(sa['ssmax_s'], self_mask)
+            sa_probs = jax.nn.softmax(sa_logits, axis=-1).astype(h.dtype)
+            if return_attn:
+                sa_list.append(sa_probs.astype(jnp.float32))
+            sa_out = jnp.einsum('bhqk,bkhd->bqhd', sa_probs, v)
+            if cfg.xsa:
+                sa_out = exclusive_self_attention(sa_out, v)
+            sa_out = sa_out.reshape(B, N, H) @ sa['o_proj']['kernel'].astype(h.dtype)
+            h = a1 * h + b1 * sa_out
 
-        # 3. GELU MLP over N registers
-        h = a1 * h + b1 * _mlp(p['mlp'], rms_norm(h, cfg.rms_norm_eps), cfg)
+            # 2. Cross-Attention: queries = registers, keys/values = [static cells, compute KV cache]
+            ca = p['cross_attn']
+            cq = (rms_norm(h, cfg.rms_norm_eps).astype(h.dtype) @ ca['q_proj']['kernel'].astype(h.dtype)).reshape(B, N, nh, hd)
+            all_k = jnp.concatenate([cell_k[i], mem_k[i]], axis=1)  # [B, P + S, nh, hd]
+            all_v = jnp.concatenate([cell_v[i], mem_v[i]], axis=1)  # [B, P + S, nh, hd]
+            ca_logits = (jnp.einsum('bqhd,bkhd->bhqk', cq, all_k) * scale).astype(jnp.float32)
+            if cfg.ssmax:
+                ca_logits = ca_logits * ssmax_scale(ca['ssmax_s'], cross_key_mask)
+            ca_logits = jnp.where(cross_key_mask, ca_logits, -jnp.inf)
+            ca_probs = jax.nn.softmax(ca_logits, axis=-1).astype(h.dtype)
+            if return_attn:
+                ca_list.append(ca_probs.astype(jnp.float32))
+            ca_out = jnp.einsum('bhqk,bkhd->bqhd', ca_probs, all_v)
+            ca_out = ca_out.reshape(B, N, H) @ ca['o_proj']['kernel'].astype(h.dtype)
+            h = a1 * h + b1 * ca_out
 
-        # 4. Dedicated KV write projection for compute tokens y^(c)_{1:N}
-        w_kv = p['write_kv']['kernel'].astype(h.dtype)
-        y_kv = (rms_norm(h, cfg.rms_norm_eps).astype(h.dtype) @ w_kv).reshape(B, N, 2 * nh, hd)
-        yk, yv = jnp.split(y_kv, 2, axis=-2)
-        yk_list.append(yk)
-        yv_list.append(yv)
+            # 3. GELU MLP over N registers
+            h = a1 * h + b1 * _mlp(p['mlp'], rms_norm(h, cfg.rms_norm_eps), cfg)
+
+            # 4. Dedicated KV write projection for compute tokens y^(c)_{1:N}
+            w_kv = p['write_kv']['kernel'].astype(h.dtype)
+            y_kv = (rms_norm(h, cfg.rms_norm_eps).astype(h.dtype) @ w_kv).reshape(B, N, 2 * nh, hd)
+            yk, yv = jnp.split(y_kv, 2, axis=-2)
+            yk_list.append(yk)
+            yv_list.append(yv)
+    else:
+        d_T = strat_type_dim
+        d_V = H - d_T
+        hd_t = d_T // nh
+        hd_v = d_V // nh
+        scale_t = 1.0 / (math.sqrt(hd_t) * cfg.softmax_temp)
+        a1_t, a1_v = _split_scale(a1, d_T)
+        b1_t, b1_v = _split_scale(b1, d_T)
+        h_t, h_v = h[..., :d_T], h[..., d_T:]
+        cdt = h.dtype
+
+        for i in range(cfg.num_layers):
+            p = core_p[f'block_{i}']
+
+            # 1. Stratified Self-Attention: Q, K strictly from h_T; V split into (v_T, v_V)
+            sa = p['self_attn']
+            nt = rms_norm(h_t, cfg.rms_norm_eps).astype(cdt)
+            nv = rms_norm(h_v, cfg.rms_norm_eps).astype(cdt)
+            qkv_t = (nt @ sa['qkv_t_proj']['kernel'].astype(cdt)).reshape(B, N, 3 * nh, hd_t)
+            q, k, v_t = jnp.split(qkv_t, 3, axis=-2)
+            v_v = (nv @ sa['v_v_proj']['kernel'].astype(cdt)).reshape(B, N, nh, hd_v)
+
+            sa_logits = (jnp.einsum('bqhd,bkhd->bhqk', q, k) * scale_t).astype(jnp.float32)
+            if cfg.ssmax:
+                sa_logits = sa_logits * ssmax_scale(sa['ssmax_s'], self_mask)
+            sa_probs = jax.nn.softmax(sa_logits, axis=-1).astype(cdt)
+            if return_attn:
+                sa_list.append(sa_probs.astype(jnp.float32))
+            sa_out_t = jnp.einsum('bhqk,bkhd->bqhd', sa_probs, v_t)
+            sa_out_v = jnp.einsum('bhqk,bkhd->bqhd', sa_probs, v_v)
+            if cfg.xsa:
+                sa_out_t = exclusive_self_attention(sa_out_t, v_t)
+                sa_out_v = exclusive_self_attention(sa_out_v, v_v)
+            h_t = a1_t * h_t + b1_t * (sa_out_t.reshape(B, N, d_T) @ sa['o_t_proj']['kernel'].astype(cdt))
+            h_v = a1_v * h_v + b1_v * (sa_out_v.reshape(B, N, d_V) @ sa['o_v_proj']['kernel'].astype(cdt))
+
+            # 2. Stratified Cross-Attention: queries strictly from h_T; values split across [hd_t, hd_v]
+            ca = p['cross_attn']
+            nt = rms_norm(h_t, cfg.rms_norm_eps).astype(cdt)
+            cq = (nt @ ca['q_proj']['kernel'].astype(cdt)).reshape(B, N, nh, hd_t)
+            all_k = jnp.concatenate([cell_k[i], mem_k[i]], axis=1)  # [B, P + S, nh, hd_t]
+            all_v = jnp.concatenate([cell_v[i], mem_v[i]], axis=1)  # [B, P + S, nh, hd_t + hd_v]
+            ca_logits = (jnp.einsum('bqhd,bkhd->bhqk', cq, all_k) * scale_t).astype(jnp.float32)
+            if cfg.ssmax:
+                ca_logits = ca_logits * ssmax_scale(ca['ssmax_s'], cross_key_mask)
+            ca_logits = jnp.where(cross_key_mask, ca_logits, -jnp.inf)
+            ca_probs = jax.nn.softmax(ca_logits, axis=-1).astype(cdt)
+            if return_attn:
+                ca_list.append(ca_probs.astype(jnp.float32))
+            ca_out = jnp.einsum('bhqk,bkhd->bqhd', ca_probs, all_v)
+            ca_out_t = ca_out[..., :hd_t].reshape(B, N, d_T) @ ca['o_t_proj']['kernel'].astype(cdt)
+            ca_out_v = ca_out[..., hd_t:].reshape(B, N, d_V) @ ca['o_v_proj']['kernel'].astype(cdt)
+            h_t = a1_t * h_t + b1_t * ca_out_t
+            h_v = a1_v * h_v + b1_v * ca_out_v
+
+            # 3. Stratified MLP: Type GELU MLP (+ optional bounded tanh V->T) + Type-gated Value Sigmoid-GLU
+            mp = p['mlp']
+            nt = rms_norm(h_t, cfg.rms_norm_eps).astype(cdt)
+            nv = rms_norm(h_v, cfg.rms_norm_eps).astype(cdt)
+            if strat_v2t:
+                v_sum = jnp.tanh(nv @ mp['v2t_proj']['kernel'].astype(cdt))
+                t_in = jnp.concatenate([nt, v_sum], axis=-1)
+            else:
+                t_in = nt
+            mlp_t = jax.nn.gelu(t_in @ mp['t_up_proj']['kernel'].astype(cdt)) @ mp['t_down_proj']['kernel'].astype(cdt)
+            gate_logits = nt @ mp['v_gate_proj']['kernel'].astype(cdt) + mp['v_gate_proj']['bias'].astype(cdt)
+            gate = jax.nn.sigmoid(gate_logits.astype(jnp.float32)).astype(cdt)
+            val_h = nv @ mp['v_val_proj']['kernel'].astype(cdt)
+            mlp_v = (gate * val_h) @ mp['v_down_proj']['kernel'].astype(cdt)
+            h_t = a1_t * h_t + b1_t * mlp_t
+            h_v = a1_v * h_v + b1_v * mlp_v
+
+            # 4. Stratified KV write head: keys yk strictly from h_T; values yv = [yv_T, yv_V]
+            nt = rms_norm(h_t, cfg.rms_norm_eps).astype(cdt)
+            nv = rms_norm(h_v, cfg.rms_norm_eps).astype(cdt)
+            y_kt = (nt @ p['write_kt_proj']['kernel'].astype(cdt)).reshape(B, N, 2 * nh, hd_t)
+            yk, yv_t = jnp.split(y_kt, 2, axis=-2)
+            yv_v = (nv @ p['write_vv_proj']['kernel'].astype(cdt)).reshape(B, N, nh, hd_v)
+            yv = jnp.concatenate([yv_t, yv_v], axis=-1)
+            yk_list.append(yk)
+            yv_list.append(yv)
+
+        h = jnp.concatenate([h_t, h_v], axis=-1)
 
     kv_out = (jnp.stack(yk_list, axis=0), jnp.stack(yv_list, axis=0))
     if return_attn:
@@ -313,6 +513,8 @@ class RegMemHaltActorValue(nn.Module):
     null_mem_token: bool = False
     reg_norm: bool = False         # apply rms_norm to carried registers x^(c+1) at the end of each pass
     reg_cell_conv: bool = False    # add residual 3x3 SAME Conv + GELU on masked cell grid before encode_cell_kv
+    strat_type_dim: int = 0        # STRAT Type-subspace width d_T (0 = standard unstratified; 0 < d_T < d_model)
+    strat_v2t: bool = True         # STRAT: allow bounded tanh(V -> T) summary into the Type MLP
     tokenizer: str = 'cell'
     tokenizer_conv_features: int = 64
 
@@ -345,6 +547,7 @@ class RegMemHaltActorValue(nn.Module):
                     self.halt_q_linear_2 = nn.Dense(2, kernel_init=q_init, bias_init=nn.initializers.zeros)
 
         check_tokenizer(self.tokenizer, self.action_head, self.obs_channels)
+        _check_strat_dims(self.config, self.strat_type_dim, self.cell_rope)
         self.cell_projection = nn.Dense(H)
         if self.reg_cell_conv:
             assert self.tokenizer == 'cell', 'reg_cell_conv needs tokenizer=cell'
@@ -361,14 +564,18 @@ class RegMemHaltActorValue(nn.Module):
         self.reg_init = self.param('reg_init', nn.initializers.normal(stddev=0.02), (self.num_registers, H))
 
         if self.null_mem_token:
-            hd = H // self.config.num_heads
+            key_hd = (self.strat_type_dim if self.strat_type_dim > 0 else H) // self.config.num_heads
             self.null_k = self.param(
                 'null_k',
                 nn.initializers.normal(stddev=0.02),
-                (self.config.num_layers, self.config.num_heads, hd),
+                (self.config.num_layers, self.config.num_heads, key_hd),
             )
 
-        self.core = RegMemCore(core_config(self.config, self.tokenizer))
+        self.core = RegMemCore(
+            core_config(self.config, self.tokenizer),
+            strat_type_dim=self.strat_type_dim,
+            strat_v2t=self.strat_v2t,
+        )
         self.actor_head = nn.Dense(self.output_dim_1, bias_init=nn.initializers.zeros)
 
         # Independent fixed-budget plain-FPRM critic (identical to FPRMMemHaltActorValue).
@@ -435,16 +642,18 @@ class RegMemHaltActorValue(nn.Module):
         core_p, actor_p = params['core'], params['actor_head']
 
         # Pre-loop: project static cell tokens into per-layer K/V cache once.
-        cell_k, cell_v = encode_cell_kv(core_p, cells, grid_shape, cfg, rope=self.cell_rope)
+        cell_k, cell_v = encode_cell_kv(
+            core_p, cells, grid_shape, cfg, rope=self.cell_rope, strat_type_dim=self.strat_type_dim,
+        )
 
         # Preallocate per-layer compute KV cache.
-        kv_shape = (cfg.num_layers, B, S, cfg.num_heads, H // cfg.num_heads)
-        mem_k0 = jnp.zeros(kv_shape, cfg.compute_dtype)
-        mem_v0 = jnp.zeros(kv_shape, cfg.compute_dtype)
+        key_hd = (self.strat_type_dim if self.strat_type_dim > 0 else H) // cfg.num_heads
+        mem_k0 = jnp.zeros((cfg.num_layers, B, S, cfg.num_heads, key_hd), cfg.compute_dtype)
+        mem_v0 = jnp.zeros((cfg.num_layers, B, S, cfg.num_heads, H // cfg.num_heads), cfg.compute_dtype)
         if self.null_mem_token:
             null_k = jnp.broadcast_to(
                 self.null_k[:, None].astype(cfg.compute_dtype),
-                (cfg.num_layers, B, cfg.num_heads, H // cfg.num_heads),
+                (cfg.num_layers, B, cfg.num_heads, key_hd),
             )
             mem_k0 = mem_k0.at[:, :, 0].set(null_k)
         memory = (mem_k0, mem_v0)
@@ -463,7 +672,7 @@ class RegMemHaltActorValue(nn.Module):
 
         def halt_head(h, finite):
             p = self.variables['params']['halt_linear']
-            logit = (gate_trunk_grad(rms_norm(h, eps=cfg.rms_norm_eps).astype(jnp.float32)) @ p['kernel'] + p['bias'])[:, 0]
+            logit = (gate_trunk_grad(_strat_rms_norm(h, self.strat_type_dim, cfg.rms_norm_eps).astype(jnp.float32)) @ p['kernel'] + p['bias'])[:, 0]
             return jnp.where(finite[:, None], jnp.stack([logit, jnp.zeros_like(logit)], axis=-1), 0.0)
 
         def body(carry, i):
@@ -471,6 +680,7 @@ class RegMemHaltActorValue(nn.Module):
             mem_valid = jnp.arange(S) < (offset + i * N)
             x_next, (yk, yv) = reg_mem_step(
                 core_p, x_reg, reg0, cell_k, cell_v, cell_mask, mem_k, mem_v, mem_valid, cfg,
+                strat_type_dim=self.strat_type_dim, strat_v2t=self.strat_v2t,
             )
             # Write y^(c)_{1:N} K/V into slots [offset + i*N : offset + (i+1)*N]
             write_start = offset + i * N
@@ -478,17 +688,17 @@ class RegMemHaltActorValue(nn.Module):
             mem_v = jax.lax.dynamic_update_slice(mem_v, yv, (0, 0, write_start, 0, 0))
 
             h_readout = x_next[:, 0]  # x^(c+1)_1
-            logits = rms_norm(h_readout, eps=cfg.rms_norm_eps) @ actor_p['kernel'] + actor_p['bias']
+            logits = _strat_rms_norm(h_readout, self.strat_type_dim, cfg.rms_norm_eps) @ actor_p['kernel'] + actor_p['bias']
             finite = jnp.all(jnp.isfinite(logits), axis=-1) & jnp.all(jnp.isfinite(x_next), axis=(-2, -1))
             x_next = jnp.where(finite[:, None, None], x_next, x_reg)
             if self.reg_norm:
-                x_next = rms_norm(x_next, eps=cfg.rms_norm_eps)
+                x_next = _strat_rms_norm(x_next, self.strat_type_dim, cfg.rms_norm_eps)
             logits = jnp.where(finite[:, None], logits, logits_prev)
             h_prev = x_reg[:, 0]
             h_new = x_next[:, 0]
 
             latent_res, _, _ = compute_residuals(x_reg, x_next, reg_mask, cfg.eps)
-            dh = rms_norm(h_new, eps=cfg.rms_norm_eps) - rms_norm(h_prev, eps=cfg.rms_norm_eps)
+            dh = _strat_rms_norm(h_new, self.strat_type_dim, cfg.rms_norm_eps) - _strat_rms_norm(h_prev, self.strat_type_dim, cfg.rms_norm_eps)
             l2 = jnp.linalg.norm(jax.lax.stop_gradient(dh).astype(jnp.float32), axis=-1)
             logits_k = (
                 halt_head(h_new, finite)
@@ -521,7 +731,7 @@ class RegMemHaltActorValue(nn.Module):
 
         if latent_thresh_head:
             p = self.variables['params']['halt_linear']
-            h_in = gate_trunk_grad(rms_norm(readout_latent_t, eps=cfg.rms_norm_eps).astype(jnp.float32))
+            h_in = gate_trunk_grad(_strat_rms_norm(readout_latent_t, self.strat_type_dim, cfg.rms_norm_eps).astype(jnp.float32))
             log_theta = (
                 math.log(max(self.halt_threshold, _KL_EPS))
                 + p['bias'][0]
@@ -546,7 +756,7 @@ class RegMemHaltActorValue(nn.Module):
             c = None
 
         if sigmoid_head and self.halt_q_head:
-            q_in = gate_trunk_grad(rms_norm(readout_latent_t, eps=cfg.rms_norm_eps).astype(jnp.float32))
+            q_in = gate_trunk_grad(_strat_rms_norm(readout_latent_t, self.strat_type_dim, cfg.rms_norm_eps).astype(jnp.float32))
 
             def _eval_q(hidden_name, linear_name):
                 h_q = q_in

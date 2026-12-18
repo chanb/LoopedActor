@@ -236,3 +236,133 @@ def test_reg_norm_and_reg_cell_conv():
     np.testing.assert_allclose(logits_t[-1], inter['intermediates']['logits'][0], atol=1e-5)
 
 
+@pytest.mark.parametrize('strat_v2t', [False, True])
+@pytest.mark.parametrize('compute_dtype', ['float32', 'bfloat16'])
+def test_strat_forward_backward_and_muon(strat_v2t, compute_dtype):
+    """STRAT reg_mem runs forward/backward cleanly with cell_rope, xsa, ssmax, reg_norm, and Muon routing."""
+    key = jax.random.PRNGKey(123)
+    obs = _make_maze_obs(key, B=4, m=5, n=5, active_k=3)
+    # d_model=64, num_heads=4 -> d_T=32 (hd_T=8), d_V=32 (hd_V=8), both divisible by 4 for 2-D RoPE.
+    cfg = FPRMConfig(
+        d_model=64, num_heads=4, num_layers=2, expansion=4.0, mlp_round_to=64,
+        residual_scaling=True, xsa=True, ssmax=True, compute_dtype=compute_dtype,
+    )
+    model = _make_model(
+        m=5, n=5, config=cfg, max_think_iters=4, halting=True,
+        reg_norm=True, strat_type_dim=32, strat_v2t=strat_v2t,
+    )
+    params = model.init(key, obs)
+
+    # All 2-D kernels under core/ must route to muon; 1-D v_gate_proj bias must route to adam.
+    labels = muon_labels(params)
+    for path, lbl in jax.tree_util.tree_leaves_with_path(labels):
+        p = '/'.join(str(k.key) for k in path)
+        if 'core' in p and p.endswith('/kernel'):
+            assert lbl == 'muon', f"Missed muon param: {p}"
+        else:
+            assert lbl == 'adam', f"Unexpected muon param: {p}"
+    assert labels['params']['core']['block_0']['mlp']['v_gate_proj']['bias'] == 'adam'
+
+    def loss_fn(p):
+        (dist, value), inter = model.apply(
+            p, obs, halt_key=jax.random.PRNGKey(2), mutable=['intermediates'],
+        )
+        loss = -jnp.mean(dist.log_prob(jnp.zeros((4,), jnp.int32))) + jnp.mean(value ** 2)
+        return loss, (dist.logits, value, inter)
+
+    (loss, (logits, value, inter)), grads = jax.value_and_grad(loss_fn, has_aux=True)(params)
+    assert logits.shape == (4, 4)
+    assert value.shape == (4,)
+    assert jnp.isfinite(loss)
+    assert all(bool(jnp.all(jnp.isfinite(g))) for g in jax.tree_util.tree_leaves(grads))
+
+
+def test_strat_strict_value_to_type_isolation():
+    """With strat_v2t=False, h_V must have zero gradient into attention probs, cache keys y_k, and next h_T;
+    with strat_v2t=True, h_V has bounded non-zero influence on next h_T while still not affecting step-0 attn."""
+    from models.reg_mem_halt import encode_cell_kv, reg_mem_step
+
+    key = jax.random.PRNGKey(77)
+    obs = _make_maze_obs(key, B=2, m=5, n=5, active_k=3)
+    d_model, d_T, nh = 64, 32, 4
+    cfg = FPRMConfig(
+        d_model=d_model, num_heads=nh, num_layers=1, expansion=4.0, mlp_round_to=64,
+        residual_scaling=True, xsa=True, ssmax=True, compute_dtype='float32',
+    )
+    x_reg = jax.random.normal(key, (2, 4, d_model))
+    reg0 = jax.random.normal(jax.random.PRNGKey(78), (2, 4, d_model))
+    mem_k = jnp.zeros((1, 2, 5, nh, d_T // nh), jnp.float32)
+    mem_v = jnp.zeros((1, 2, 5, nh, d_model // nh), jnp.float32)
+    mem_valid = jnp.array([True, False, False, False, False])
+
+    for strat_v2t in (False, True):
+        model = _make_model(
+            m=5, n=5, config=cfg, max_think_iters=2, halting=False,
+            strat_type_dim=d_T, strat_v2t=strat_v2t,
+        )
+        params = model.init(key, obs)['params']
+        cells = obs.reshape(2, 25, 4) @ params['cell_projection']['kernel'] + params['cell_projection']['bias']
+        cell_mask = obs.reshape(2, 25, 4)[..., -1] > 0.5
+        cell_k, cell_v = encode_cell_kv(params['core'], cells, (5, 5), cfg, rope=True, strat_type_dim=d_T)
+
+        def type_and_routing_scalar(xr):
+            x_next, (yk, _), (sa_p, ca_p) = reg_mem_step(
+                params['core'], xr, reg0, cell_k, cell_v, cell_mask, mem_k, mem_v, mem_valid, cfg,
+                return_attn=True, strat_type_dim=d_T, strat_v2t=strat_v2t,
+            )
+            return jnp.sum(x_next[..., :d_T] ** 2) + jnp.sum(yk ** 2) + jnp.sum(sa_p ** 2) + jnp.sum(ca_p ** 2)
+
+        g_xr = jax.grad(type_and_routing_scalar)(x_reg)
+        grad_on_val = float(jnp.linalg.norm(g_xr[..., d_T:]))
+        grad_on_type = float(jnp.linalg.norm(g_xr[..., :d_T]))
+        assert grad_on_type > 0.0
+        if not strat_v2t:
+            assert grad_on_val == 0.0, f"Expected exact zero V->T/routing grad, got {grad_on_val}"
+        else:
+            assert grad_on_val > 0.0, "Expected non-zero bounded V->T grad when strat_v2t=True"
+
+
+@pytest.mark.parametrize('strat_v2t', [False, True])
+def test_analyze_reg_mem_attention_strat(strat_v2t):
+    """analyze_reg_mem_attention infers STRAT spec and matches RegMemHaltActorValue logits + computes saliency."""
+    from exp.analyze_reg_mem_attention import (
+        compute_cell_grad_saliency,
+        infer_model_spec,
+        run_reg_mem_with_attn,
+    )
+
+    key = jax.random.PRNGKey(321)
+    obs = _make_maze_obs(key, B=2, m=5, n=5, active_k=3)
+    cfg = FPRMConfig(
+        d_model=64, num_heads=4, num_layers=1, expansion=4.0, mlp_round_to=64,
+        residual_scaling=True, xsa=True, ssmax=True, compute_dtype='float32',
+    )
+    model = _make_model(
+        m=5, n=5, config=cfg, max_think_iters=3, halting=False,
+        reg_norm=True, strat_type_dim=32, strat_v2t=strat_v2t,
+    )
+    params = model.init(key, obs)
+    (_, _), inter = model.apply(params, obs, mutable=['intermediates'])
+
+    spec = infer_model_spec(params)
+    assert spec['strat_type_dim'] == 32
+    assert spec['strat_v2t'] is strat_v2t
+
+    logits_t, sa_t, ca_t, _ = run_reg_mem_with_attn(
+        params, None, obs, spec, 5, 5, 3,
+        cell_rope=True, xsa=True, compute_dtype='float32', reg_norm=True,
+    )
+    np.testing.assert_allclose(logits_t[-1], inter['intermediates']['logits'][0], atol=1e-5)
+    assert sa_t.shape == (3, 1, 2, 4, 4, 4)
+    assert ca_t.shape[0] == 3
+
+    sal = compute_cell_grad_saliency(
+        params, None, obs[:1], spec, 5, 5, 3,
+        cell_rope=True, xsa=True, compute_dtype='float32', reg_norm=True,
+    )
+    assert sal.shape == (3, 25)
+    assert np.all(np.isfinite(sal))
+
+
+
+

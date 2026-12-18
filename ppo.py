@@ -127,6 +127,8 @@ class Args:
     num_registers: int = 8                # reg_mem: number of learned register tokens x_{1:N}
     reg_norm: bool = False                # reg_mem: apply rms_norm to carried registers x^(c+1) after each pass
     reg_cell_conv: bool = False           # reg_mem: add residual 3x3 SAME Conv + GELU on masked cell grid before encode_cell_kv
+    reg_strat_type_dim: int = 0           # reg_mem: STRAT Type-subspace width d_T (0 = standard unstratified; 0 < d_T < d_model)
+    reg_strat_v2t: bool = True            # reg_mem (STRAT): allow bounded tanh(V -> T) summary into the Type MLP
     num_blocks: int = 8                   # blocks of the multi_block baseline
     # observation tokenization (all architectures): 'cell' = one token per grid cell from its channels +
     # geometry; 'flat' = one token per observation dimension; 'conv' = 3x3 conv, one token per output channel
@@ -775,6 +777,8 @@ def main(args: Args):
             null_mem_token=args.null_mem_token,
             reg_norm=args.reg_norm,
             reg_cell_conv=args.reg_cell_conv,
+            strat_type_dim=args.reg_strat_type_dim,
+            strat_v2t=args.reg_strat_v2t,
         )
     elif args.architecture in ('single_block', 'multi_block'):
         actor_critic_network = TransformerActorValue(
