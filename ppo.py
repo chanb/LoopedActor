@@ -1018,9 +1018,13 @@ def main(args: Args):
             ent_t = jnp.mean(-jnp.sum(p_all * lp_all, axis=-1), axis=-1)          # [T]
             max_p_t = jnp.mean(jnp.max(p_all, axis=-1), axis=-1)                  # [T]
             argmax_t = jnp.argmax(lp_all, axis=-1)                                # [T, B]
+            chosen_p_t = jnp.mean(jnp.take_along_axis(p_all, data.action.astype(jnp.int32)[None, :, None], axis=-1)[..., 0], axis=-1)  # [T]
+            final_a_p_t = jnp.mean(jnp.take_along_axis(p_all, argmax_t[-1][None, :, None], axis=-1)[..., 0], axis=-1)                  # [T]
             T_passes = lp_all.shape[0]
             halt_metrics.update({f'policy_entropy/pass_{i + 1:02d}': ent_t[i] for i in range(T_passes)})
             halt_metrics.update({f'policy_max_prob/pass_{i + 1:02d}': max_p_t[i] for i in range(T_passes)})
+            halt_metrics.update({f'policy_chosen_prob/pass_{i + 1:02d}': chosen_p_t[i] for i in range(T_passes)})
+            halt_metrics.update({f'policy_final_argmax_prob/pass_{i + 1:02d}': final_a_p_t[i] for i in range(T_passes)})
             if T_passes > 1:
                 flip_t = jnp.mean((argmax_t[1:] != argmax_t[:-1]).astype(jnp.float32), axis=-1)       # [T - 1]
                 match_final_t = jnp.mean((argmax_t[:-1] == argmax_t[-1:]).astype(jnp.float32), axis=-1)  # [T - 1]
