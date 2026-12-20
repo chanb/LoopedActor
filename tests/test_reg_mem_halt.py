@@ -364,5 +364,110 @@ def test_analyze_reg_mem_attention_strat(strat_v2t):
     assert np.all(np.isfinite(sal))
 
 
+@pytest.mark.parametrize('strat_type_dim', [0, 32])
+def test_reg_state_gate(strat_type_dim):
+    """Scalar state gate: init value ~0.35, Adam routing, finite grads, cell_mask invariance, analyzer parity."""
+    from exp.analyze_reg_mem_attention import infer_model_spec, run_reg_mem_with_attn
+
+    key = jax.random.PRNGKey(77)
+    obs = _make_maze_obs(key, B=3, m=5, n=5, active_k=3)
+    cfg = FPRMConfig(
+        d_model=64, num_heads=4, num_layers=1, expansion=4.0, mlp_round_to=64,
+        residual_scaling=False, xsa=True, ssmax=True, compute_dtype='float32',
+    )
+    model = _make_model(
+        m=5, n=5, config=cfg, max_think_iters=4, halting=True,
+        reg_state_gate=True, strat_type_dim=strat_type_dim,
+    )
+    params = model.init(key, obs)
+
+    # 1. All gate_w / gate_b params must route to 'adam' (never 'muon')
+    labels = muon_labels(params)
+    b0_lbl = labels['params']['core']['block_0']
+    for prefix in ('sa', 'ca', 'mlp'):
+        assert b0_lbl[f'{prefix}_gate_w'] == 'adam'
+        assert b0_lbl[f'{prefix}_gate_b'] == 'adam'
+
+    # 2. Forward + backward finiteness + gate_mean_t ≈ 0.35 at init
+    def loss_fn(p):
+        (dist, val), inter = model.apply(p, obs, halt_steps=jnp.array([4, 4, 4]), mutable=['intermediates'])
+        return -jnp.mean(dist.log_prob(jnp.zeros((3,), jnp.int32))) + jnp.mean(val ** 2), inter
+
+    (loss, inter), grads = jax.value_and_grad(loss_fn, has_aux=True)(params)
+    assert jnp.isfinite(loss)
+    assert all(bool(jnp.all(jnp.isfinite(g))) for g in jax.tree_util.tree_leaves(grads))
+    gt = inter['intermediates']['state_gate_t'][0]  # [T, B]
+    assert gt.shape == (4, 3)
+    np.testing.assert_allclose(gt, np.full((4, 3), 0.35), atol=1e-4)
+    # Gradients must flow into gate_w and gate_b
+    b0_g = grads['params']['core']['block_0']
+    assert float(jnp.linalg.norm(b0_g['sa_gate_w'])) > 0.0
+    assert float(jnp.linalg.norm(b0_g['ca_gate_w'])) > 0.0
+    assert float(jnp.linalg.norm(b0_g['mlp_gate_w'])) > 0.0
+
+    # 3. Analyzer auto-detects reg_state_gate and matches model logits
+    spec = infer_model_spec(params)
+    assert spec['reg_state_gate'] is True
+    logits_t, _, _, _ = run_reg_mem_with_attn(
+        params, None, obs, spec, 5, 5, 4,
+        cell_rope=True, xsa=True, compute_dtype='float32',
+    )
+    np.testing.assert_allclose(logits_t[-1], inter['intermediates']['logits'][0], atol=1e-5)
+
+
+@pytest.mark.parametrize('slots_per_expert', [1, 2])
+def test_reg_mem_soft_moe(slots_per_expert):
+    """Verify Puigcerver et al. (ICLR 2024) Soft MoE + 1 always-active shared expert:
+    finiteness, gradients into shared/phi/phi_scale/experts, entropy bounds, and Muon/Adam routing."""
+    key = jax.random.PRNGKey(777)
+    obs = _make_maze_obs(key, B=4, m=5, n=5, active_k=3)
+    cfg = FPRMConfig(
+        d_model=32, num_heads=4, num_layers=1, expansion=4.0, mlp_round_to=32,
+        residual_scaling=False, xsa=True, ssmax=True, compute_dtype='float32',
+    )
+    model = _make_model(
+        m=5, n=5, config=cfg, num_registers=4, max_think_iters=4, halting=True,
+        moe_num_experts=4, moe_slots_per_expert=slots_per_expert,
+    )
+    params = model.init(key, obs)
+
+    # 1. Shared expert 2-D kernels route to Muon; phi, phi_scale, 3-D stacked experts route to Adam
+    mlp_lbl = muon_labels(params)['params']['core']['block_0']['mlp']
+    assert mlp_lbl['shared_up_proj']['kernel'] == 'muon'
+    assert mlp_lbl['shared_down_proj']['kernel'] == 'muon'
+    assert mlp_lbl['phi'] == 'adam'
+    assert mlp_lbl['phi_scale'] == 'adam'
+    assert mlp_lbl['experts_up'] == 'adam'
+    assert mlp_lbl['experts_down'] == 'adam'
+
+    # 2. Forward + backward finiteness
+    def loss_fn(p):
+        (dist, val), inter = model.apply(p, obs, halt_steps=jnp.array([4, 4, 4, 4]), mutable=['intermediates'])
+        loss = -jnp.mean(dist.log_prob(jnp.zeros((4,), jnp.int32))) + jnp.mean(val ** 2)
+        return loss, inter
+
+    (loss, inter), grads = jax.value_and_grad(loss_fn, has_aux=True)(params)
+    assert jnp.isfinite(loss)
+    assert all(bool(jnp.all(jnp.isfinite(g))) for g in jax.tree_util.tree_leaves(grads))
+
+    # 3. Diagnostics & gradient flow checks
+    disp_t = inter['intermediates']['moe_dispatch_ent_t'][0]  # [T]
+    comb_t = inter['intermediates']['moe_combine_ent_t'][0]   # [T]
+    frac_t = inter['intermediates']['moe_expert_frac_t'][0]   # [T, E]
+    assert frac_t.shape == (4, 4)
+    np.testing.assert_allclose(jnp.sum(frac_t, axis=-1), jnp.ones((4,)), atol=1e-5)
+    assert bool(jnp.all((disp_t >= 0.0) & (disp_t <= np.log(4) + 1e-5)))
+    assert bool(jnp.all((comb_t >= 0.0) & (comb_t <= np.log(4 * slots_per_expert) + 1e-5)))
+
+    mlp_g = grads['params']['core']['block_0']['mlp']
+    assert float(jnp.linalg.norm(mlp_g['shared_up_proj']['kernel'])) > 0.0
+    assert float(jnp.linalg.norm(mlp_g['phi'])) > 0.0
+    assert float(jnp.linalg.norm(mlp_g['phi_scale'])) > 0.0
+    assert float(jnp.linalg.norm(mlp_g['experts_up'])) > 0.0
+    assert float(jnp.linalg.norm(mlp_g['experts_down'])) > 0.0
+
+
+
+
 
 

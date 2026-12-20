@@ -178,10 +178,12 @@ class RegMemCrossAttn(nn.Module):
 
 
 class RegMemMLP(nn.Module):
-    """GELU MLP (standard) or STRAT partitioned MLP (Type GELU MLP + Type-gated Value Sigmoid-GLU)."""
+    """GELU MLP (standard), Puigcerver Soft MoE + 1 shared expert, or STRAT partitioned MLP."""
     config: FPRMConfig
     strat_type_dim: int = 0
     strat_v2t: bool = True
+    moe_num_experts: int = 0
+    moe_slots_per_expert: int = 1
 
     @nn.compact
     def __call__(self, x):
@@ -191,6 +193,19 @@ class RegMemMLP(nn.Module):
         d_T = self.strat_type_dim
         if d_T == 0:
             inter = mlp_hidden_dim(cfg)
+            if self.moe_num_experts > 0:
+                d_exp = max(inter // 2, 1)
+                E = self.moe_num_experts
+                P_s = self.moe_slots_per_expert
+                # 1 always-active shared expert (2-D kernels -> Muon)
+                ys = nn.Dense(d_exp, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(H)), dtype=cdt, name='shared_up_proj')(x)
+                out = nn.Dense(H, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(d_exp)), dtype=cdt, name='shared_down_proj')(ys)
+                # Puigcerver et al. (ICLR 2024) Soft MoE: slot embeddings phi [H, E, P_s], learned scale, stacked experts
+                _ = self.param('phi', trunc_normal_init(1.0 / math.sqrt(H)), (H, E, P_s))
+                _ = self.param('phi_scale', nn.initializers.ones, (1,))
+                _ = self.param('experts_up', trunc_normal_init(1.0 / math.sqrt(H)), (E, H, d_exp))
+                _ = self.param('experts_down', trunc_normal_init(1.0 / math.sqrt(d_exp)), (E, d_exp, H))
+                return out
             y = nn.Dense(inter, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(H)), dtype=cdt, name='up_proj')(x)
             return nn.Dense(H, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(inter)), dtype=cdt, name='down_proj')(y)
         d_V = H - d_T
@@ -215,11 +230,66 @@ class RegMemMLP(nn.Module):
         return jnp.concatenate([ot, ov], axis=-1)
 
 
+def _soft_moe_mlp(mp, x, eps: float = 1e-6):
+    """Puigcerver et al. (ICLR 2024) Soft MoE + 1 always-active shared expert.
+
+    x: [B, N, H] in compute_dtype.
+    Returns (out [B, N, H], dispatch_ent (), combine_ent (), expert_frac [E]).
+    """
+    cdt = x.dtype
+    B, N, H = x.shape
+
+    # 1. Always-active shared expert
+    y_shared = jax.nn.gelu(x @ mp['shared_up_proj']['kernel'].astype(cdt)) @ mp['shared_down_proj']['kernel'].astype(cdt)
+
+    # 2. L2-normalized tokens & slot embeddings + learned logit scale (in fp32)
+    x32 = x.astype(jnp.float32)
+    phi32 = mp['phi'].astype(jnp.float32)  # [H, E, P_s]
+    x_norm = x32 * jax.lax.rsqrt(jnp.maximum(jnp.sum(x32 * x32, axis=-1, keepdims=True), eps * eps))
+    phi_norm = phi32 * jax.lax.rsqrt(jnp.maximum(jnp.sum(phi32 * phi32, axis=0, keepdims=True), eps * eps))
+    scale = mp['phi_scale'].astype(jnp.float32)  # [1]
+    logits = scale * jnp.einsum('bnh,hep->bnep', x_norm, phi_norm)  # [B, N, E, P_s]
+
+    # 3. Dispatch weights D: softmax over tokens N (axis=1) -> soft input slots [B, E, P_s, H]
+    D = jax.nn.softmax(logits, axis=1)  # [B, N, E, P_s]
+    x_slots = jnp.einsum('bnep,bnh->beph', D.astype(cdt), x)
+
+    # 4. Each expert e processes only its P_s slots
+    h_slots = jax.nn.gelu(jnp.einsum('beph,ehd->bepd', x_slots, mp['experts_up'].astype(cdt)))
+    y_slots = jnp.einsum('bepd,edh->beph', h_slots, mp['experts_down'].astype(cdt))
+
+    # 5. Combine weights C: softmax over all E * P_s slots (axes=(2, 3)) -> [B, N, H]
+    E, P_s = logits.shape[2], logits.shape[3]
+    C = jax.nn.softmax(logits.reshape(B, N, E * P_s), axis=-1).reshape(B, N, E, P_s)
+    y_routed = jnp.einsum('bnep,beph->bnh', C.astype(cdt), y_slots)
+
+    # Diagnostics (stop_gradient): dispatch entropy over N, combine entropy over E*P_s, mean combine mass per expert
+    dispatch_ent = -jnp.mean(jnp.sum(D * jnp.log(jnp.maximum(D, 1e-10)), axis=1))
+    C_flat = C.reshape(B, N, E * P_s)
+    combine_ent = -jnp.mean(jnp.sum(C_flat * jnp.log(jnp.maximum(C_flat, 1e-10)), axis=-1))
+    expert_frac = jnp.mean(jnp.sum(C, axis=-1), axis=(0, 1))  # [E], sums to 1
+    return (
+        y_shared + y_routed,
+        jax.lax.stop_gradient(dispatch_ent),
+        jax.lax.stop_gradient(combine_ent),
+        jax.lax.stop_gradient(expert_frac),
+    )
+
+
+def _scalar_gate(u, w, b):
+    """Per-token scalar convex gate g = sigmoid(u . w + b) in [B, N, 1] (computed in fp32, cast to u.dtype)."""
+    logit = jnp.einsum('bnh,h->bn', u.astype(jnp.float32), w.astype(jnp.float32)) + b.astype(jnp.float32)
+    return jax.nn.sigmoid(logit)[..., None].astype(u.dtype)
+
+
 class RegMemBlock(nn.Module):
     """Parameter container for one layer: Self-Attn + Cross-Attn + MLP + dedicated KV write head."""
     config: FPRMConfig
     strat_type_dim: int = 0
     strat_v2t: bool = True
+    state_gate: bool = False
+    moe_num_experts: int = 0
+    moe_slots_per_expert: int = 1
 
     @nn.compact
     def __call__(self, x, cells):
@@ -229,7 +299,16 @@ class RegMemBlock(nn.Module):
         d_T = self.strat_type_dim
         _ = RegMemSelfAttn(cfg, strat_type_dim=d_T, name='self_attn')(x)
         _ = RegMemCrossAttn(cfg, strat_type_dim=d_T, name='cross_attn')(x, cells)
-        _ = RegMemMLP(cfg, strat_type_dim=d_T, strat_v2t=self.strat_v2t, name='mlp')(x)
+        _ = RegMemMLP(
+            cfg, strat_type_dim=d_T, strat_v2t=self.strat_v2t,
+            moe_num_experts=self.moe_num_experts, moe_slots_per_expert=self.moe_slots_per_expert, name='mlp',
+        )(x)
+        if self.state_gate:
+            # 1-D gate_w (H,) + gate_b (1,) per sub-block -> routed to Adam (avoids Muon on 1-col matrices).
+            g_bias_init = nn.initializers.constant(_logit(0.35))
+            for prefix in ('sa', 'ca', 'mlp'):
+                _ = self.param(f'{prefix}_gate_w', nn.initializers.zeros, (H,))
+                _ = self.param(f'{prefix}_gate_b', g_bias_init, (1,))
         if d_T == 0:
             _ = nn.Dense(2 * H, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(H)), dtype=cdt, name='write_kv')(x)
         else:
@@ -244,6 +323,9 @@ class RegMemCore(nn.Module):
     config: FPRMConfig
     strat_type_dim: int = 0
     strat_v2t: bool = True
+    state_gate: bool = False
+    moe_num_experts: int = 0
+    moe_slots_per_expert: int = 1
 
     @nn.compact
     def __call__(self, x, cells):
@@ -253,7 +335,11 @@ class RegMemCore(nn.Module):
             _ = self.param('alpha_1_logit', nn.initializers.constant(_logit(cfg.alpha_1_init)), (H,))
             _ = self.param('alpha_2_logit', nn.initializers.constant(_logit(cfg.alpha_2_init)), (H,))
         for i in range(cfg.num_layers):
-            x = RegMemBlock(cfg, strat_type_dim=self.strat_type_dim, strat_v2t=self.strat_v2t, name=f'block_{i}')(x, cells)
+            x = RegMemBlock(
+                cfg, strat_type_dim=self.strat_type_dim, strat_v2t=self.strat_v2t,
+                state_gate=self.state_gate, moe_num_experts=self.moe_num_experts,
+                moe_slots_per_expert=self.moe_slots_per_expert, name=f'block_{i}',
+            )(x, cells)
         return x
 
 
@@ -303,6 +389,8 @@ def encode_cell_kv(core_p, cells, grid_shape, cfg: FPRMConfig, rope: bool = Fals
 def reg_mem_step(
     core_p, x_reg, reg_init, cell_k, cell_v, cell_mask, mem_k, mem_v, mem_valid, cfg: FPRMConfig,
     return_attn: bool = False, strat_type_dim: int = 0, strat_v2t: bool = True,
+    state_gate: bool = False, return_gate: bool = False,
+    moe_num_experts: int = 0, return_moe: bool = False,
 ):
     """One recurrent step over N registers attending to themselves and cross-attending to [cells, mem].
 
@@ -331,6 +419,8 @@ def reg_mem_step(
 
     yk_list, yv_list = [], []
     sa_list, ca_list = [], []
+    gate_list = []
+    moe_disp_list, moe_comb_list, moe_frac_list = [], [], []
 
     if strat_type_dim == 0:
         scale = 1.0 / (math.sqrt(hd) * cfg.softmax_temp)
@@ -339,7 +429,8 @@ def reg_mem_step(
 
             # 1. Self-Attention over N registers
             sa = p['self_attn']
-            q, k, v = _qkv(sa, rms_norm(h, cfg.rms_norm_eps), cfg)  # [B, N, nh, hd]
+            u_sa = rms_norm(h, cfg.rms_norm_eps)
+            q, k, v = _qkv(sa, u_sa, cfg)  # [B, N, nh, hd]
             sa_logits = (jnp.einsum('bqhd,bkhd->bhqk', q, k) * scale).astype(jnp.float32)
             if cfg.ssmax:
                 sa_logits = sa_logits * ssmax_scale(sa['ssmax_s'], self_mask)
@@ -350,11 +441,18 @@ def reg_mem_step(
             if cfg.xsa:
                 sa_out = exclusive_self_attention(sa_out, v)
             sa_out = sa_out.reshape(B, N, H) @ sa['o_proj']['kernel'].astype(h.dtype)
-            h = a1 * h + b1 * sa_out
+            if state_gate:
+                g_sa = _scalar_gate(u_sa, p['sa_gate_w'], p['sa_gate_b'])
+                h = (1.0 - g_sa) * h + g_sa * sa_out
+                if return_gate:
+                    gate_list.append(jnp.mean(g_sa.astype(jnp.float32), axis=(1, 2)))
+            else:
+                h = a1 * h + b1 * sa_out
 
             # 2. Cross-Attention: queries = registers, keys/values = [static cells, compute KV cache]
             ca = p['cross_attn']
-            cq = (rms_norm(h, cfg.rms_norm_eps).astype(h.dtype) @ ca['q_proj']['kernel'].astype(h.dtype)).reshape(B, N, nh, hd)
+            u_ca = rms_norm(h, cfg.rms_norm_eps)
+            cq = (u_ca.astype(h.dtype) @ ca['q_proj']['kernel'].astype(h.dtype)).reshape(B, N, nh, hd)
             all_k = jnp.concatenate([cell_k[i], mem_k[i]], axis=1)  # [B, P + S, nh, hd]
             all_v = jnp.concatenate([cell_v[i], mem_v[i]], axis=1)  # [B, P + S, nh, hd]
             ca_logits = (jnp.einsum('bqhd,bkhd->bhqk', cq, all_k) * scale).astype(jnp.float32)
@@ -366,10 +464,31 @@ def reg_mem_step(
                 ca_list.append(ca_probs.astype(jnp.float32))
             ca_out = jnp.einsum('bhqk,bkhd->bqhd', ca_probs, all_v)
             ca_out = ca_out.reshape(B, N, H) @ ca['o_proj']['kernel'].astype(h.dtype)
-            h = a1 * h + b1 * ca_out
+            if state_gate:
+                g_ca = _scalar_gate(u_ca, p['ca_gate_w'], p['ca_gate_b'])
+                h = (1.0 - g_ca) * h + g_ca * ca_out
+                if return_gate:
+                    gate_list.append(jnp.mean(g_ca.astype(jnp.float32), axis=(1, 2)))
+            else:
+                h = a1 * h + b1 * ca_out
 
-            # 3. GELU MLP over N registers
-            h = a1 * h + b1 * _mlp(p['mlp'], rms_norm(h, cfg.rms_norm_eps), cfg)
+            # 3. GELU MLP (or Puigcerver Soft MoE + shared expert) over N registers
+            u_mlp = rms_norm(h, cfg.rms_norm_eps)
+            if moe_num_experts > 0:
+                mlp_out, m_disp, m_comb, m_frac = _soft_moe_mlp(p['mlp'], u_mlp)
+                if return_moe:
+                    moe_disp_list.append(m_disp)
+                    moe_comb_list.append(m_comb)
+                    moe_frac_list.append(m_frac)
+            else:
+                mlp_out = _mlp(p['mlp'], u_mlp, cfg)
+            if state_gate:
+                g_mlp = _scalar_gate(u_mlp, p['mlp_gate_w'], p['mlp_gate_b'])
+                h = (1.0 - g_mlp) * h + g_mlp * mlp_out
+                if return_gate:
+                    gate_list.append(jnp.mean(g_mlp.astype(jnp.float32), axis=(1, 2)))
+            else:
+                h = a1 * h + b1 * mlp_out
 
             # 4. Dedicated KV write projection for compute tokens y^(c)_{1:N}
             w_kv = p['write_kv']['kernel'].astype(h.dtype)
@@ -410,12 +529,22 @@ def reg_mem_step(
             if cfg.xsa:
                 sa_out_t = exclusive_self_attention(sa_out_t, v_t)
                 sa_out_v = exclusive_self_attention(sa_out_v, v_v)
-            h_t = a1_t * h_t + b1_t * (sa_out_t.reshape(B, N, d_T) @ sa['o_t_proj']['kernel'].astype(cdt))
-            h_v = a1_v * h_v + b1_v * (sa_out_v.reshape(B, N, d_V) @ sa['o_v_proj']['kernel'].astype(cdt))
+            sa_o_t = sa_out_t.reshape(B, N, d_T) @ sa['o_t_proj']['kernel'].astype(cdt)
+            sa_o_v = sa_out_v.reshape(B, N, d_V) @ sa['o_v_proj']['kernel'].astype(cdt)
+            if state_gate:
+                g_sa = _scalar_gate(jnp.concatenate([nt, nv], axis=-1), p['sa_gate_w'], p['sa_gate_b'])
+                h_t = (1.0 - g_sa) * h_t + g_sa * sa_o_t
+                h_v = (1.0 - g_sa) * h_v + g_sa * sa_o_v
+                if return_gate:
+                    gate_list.append(jnp.mean(g_sa.astype(jnp.float32), axis=(1, 2)))
+            else:
+                h_t = a1_t * h_t + b1_t * sa_o_t
+                h_v = a1_v * h_v + b1_v * sa_o_v
 
             # 2. Stratified Cross-Attention: queries strictly from h_T; values split across [hd_t, hd_v]
             ca = p['cross_attn']
             nt = rms_norm(h_t, cfg.rms_norm_eps).astype(cdt)
+            nv_ca = rms_norm(h_v, cfg.rms_norm_eps).astype(cdt) if state_gate else None
             cq = (nt @ ca['q_proj']['kernel'].astype(cdt)).reshape(B, N, nh, hd_t)
             all_k = jnp.concatenate([cell_k[i], mem_k[i]], axis=1)  # [B, P + S, nh, hd_t]
             all_v = jnp.concatenate([cell_v[i], mem_v[i]], axis=1)  # [B, P + S, nh, hd_t + hd_v]
@@ -429,8 +558,15 @@ def reg_mem_step(
             ca_out = jnp.einsum('bhqk,bkhd->bqhd', ca_probs, all_v)
             ca_out_t = ca_out[..., :hd_t].reshape(B, N, d_T) @ ca['o_t_proj']['kernel'].astype(cdt)
             ca_out_v = ca_out[..., hd_t:].reshape(B, N, d_V) @ ca['o_v_proj']['kernel'].astype(cdt)
-            h_t = a1_t * h_t + b1_t * ca_out_t
-            h_v = a1_v * h_v + b1_v * ca_out_v
+            if state_gate:
+                g_ca = _scalar_gate(jnp.concatenate([nt, nv_ca], axis=-1), p['ca_gate_w'], p['ca_gate_b'])
+                h_t = (1.0 - g_ca) * h_t + g_ca * ca_out_t
+                h_v = (1.0 - g_ca) * h_v + g_ca * ca_out_v
+                if return_gate:
+                    gate_list.append(jnp.mean(g_ca.astype(jnp.float32), axis=(1, 2)))
+            else:
+                h_t = a1_t * h_t + b1_t * ca_out_t
+                h_v = a1_v * h_v + b1_v * ca_out_v
 
             # 3. Stratified MLP: Type GELU MLP (+ optional bounded tanh V->T) + Type-gated Value Sigmoid-GLU
             mp = p['mlp']
@@ -446,8 +582,15 @@ def reg_mem_step(
             gate = jax.nn.sigmoid(gate_logits.astype(jnp.float32)).astype(cdt)
             val_h = nv @ mp['v_val_proj']['kernel'].astype(cdt)
             mlp_v = (gate * val_h) @ mp['v_down_proj']['kernel'].astype(cdt)
-            h_t = a1_t * h_t + b1_t * mlp_t
-            h_v = a1_v * h_v + b1_v * mlp_v
+            if state_gate:
+                g_mlp = _scalar_gate(jnp.concatenate([nt, nv], axis=-1), p['mlp_gate_w'], p['mlp_gate_b'])
+                h_t = (1.0 - g_mlp) * h_t + g_mlp * mlp_t
+                h_v = (1.0 - g_mlp) * h_v + g_mlp * mlp_v
+                if return_gate:
+                    gate_list.append(jnp.mean(g_mlp.astype(jnp.float32), axis=(1, 2)))
+            else:
+                h_t = a1_t * h_t + b1_t * mlp_t
+                h_v = a1_v * h_v + b1_v * mlp_v
 
             # 4. Stratified KV write head: keys yk strictly from h_T; values yv = [yv_T, yv_V]
             nt = rms_norm(h_t, cfg.rms_norm_eps).astype(cdt)
@@ -462,8 +605,23 @@ def reg_mem_step(
         h = jnp.concatenate([h_t, h_v], axis=-1)
 
     kv_out = (jnp.stack(yk_list, axis=0), jnp.stack(yv_list, axis=0))
+    gate_mean = jnp.mean(jnp.stack(gate_list, axis=0), axis=0) if (return_gate and gate_list) else jnp.zeros((B,), jnp.float32)
     if return_attn:
         return h.astype(x_reg.dtype), kv_out, (jnp.stack(sa_list, axis=0), jnp.stack(ca_list, axis=0))
+    if return_moe:
+        if moe_disp_list:
+            moe_stats = (
+                jnp.mean(jnp.stack(moe_disp_list, axis=0)),
+                jnp.mean(jnp.stack(moe_comb_list, axis=0)),
+                jnp.mean(jnp.stack(moe_frac_list, axis=0), axis=0),
+            )
+        else:
+            moe_stats = (jnp.zeros((), jnp.float32), jnp.zeros((), jnp.float32), jnp.zeros((max(moe_num_experts, 1),), jnp.float32))
+        if return_gate:
+            return h.astype(x_reg.dtype), kv_out, gate_mean, moe_stats
+        return h.astype(x_reg.dtype), kv_out, moe_stats
+    if return_gate:
+        return h.astype(x_reg.dtype), kv_out, gate_mean
     return h.astype(x_reg.dtype), kv_out
 
 
@@ -513,6 +671,9 @@ class RegMemHaltActorValue(nn.Module):
     null_mem_token: bool = False
     reg_norm: bool = False         # apply rms_norm to carried registers x^(c+1) at the end of each pass
     reg_cell_conv: bool = False    # add residual 3x3 SAME Conv + GELU on masked cell grid before encode_cell_kv
+    reg_state_gate: bool = False   # per-token scalar convex gate g(h) = sigmoid(u.w + b) on SA/CA/MLP residuals
+    moe_num_experts: int = 0       # >0: Puigcerver Soft MoE (E routed experts + 1 always-active shared expert)
+    moe_slots_per_expert: int = 1  # Soft MoE: number of input/output slots per expert (total slots = E * P_s)
     strat_type_dim: int = 0        # STRAT Type-subspace width d_T (0 = standard unstratified; 0 < d_T < d_model)
     strat_v2t: bool = True         # STRAT: allow bounded tanh(V -> T) summary into the Type MLP
     tokenizer: str = 'cell'
@@ -548,6 +709,9 @@ class RegMemHaltActorValue(nn.Module):
 
         check_tokenizer(self.tokenizer, self.action_head, self.obs_channels)
         _check_strat_dims(self.config, self.strat_type_dim, self.cell_rope)
+        if self.moe_num_experts > 0:
+            assert self.strat_type_dim == 0, "moe_num_experts > 0 is not supported with strat_type_dim > 0"
+            assert self.moe_slots_per_expert >= 1, f"moe_slots_per_expert must be >= 1, got {self.moe_slots_per_expert}"
         self.cell_projection = nn.Dense(H)
         if self.reg_cell_conv:
             assert self.tokenizer == 'cell', 'reg_cell_conv needs tokenizer=cell'
@@ -575,6 +739,9 @@ class RegMemHaltActorValue(nn.Module):
             core_config(self.config, self.tokenizer),
             strat_type_dim=self.strat_type_dim,
             strat_v2t=self.strat_v2t,
+            state_gate=self.reg_state_gate,
+            moe_num_experts=self.moe_num_experts,
+            moe_slots_per_expert=self.moe_slots_per_expert,
         )
         self.actor_head = nn.Dense(self.output_dim_1, bias_init=nn.initializers.zeros)
 
@@ -678,9 +845,11 @@ class RegMemHaltActorValue(nn.Module):
         def body(carry, i):
             x_reg, logits_prev, nonfinite, (mem_k, mem_v) = carry
             mem_valid = jnp.arange(S) < (offset + i * N)
-            x_next, (yk, yv) = reg_mem_step(
+            x_next, (yk, yv), gate_mean, moe_stats = reg_mem_step(
                 core_p, x_reg, reg0, cell_k, cell_v, cell_mask, mem_k, mem_v, mem_valid, cfg,
                 strat_type_dim=self.strat_type_dim, strat_v2t=self.strat_v2t,
+                state_gate=self.reg_state_gate, return_gate=True,
+                moe_num_experts=self.moe_num_experts, return_moe=True,
             )
             # Write y^(c)_{1:N} K/V into slots [offset + i*N : offset + (i+1)*N]
             write_start = offset + i * N
@@ -707,12 +876,19 @@ class RegMemHaltActorValue(nn.Module):
             )
             nonfinite = nonfinite | ~finite
             carry = (x_next, logits, nonfinite, (mem_k, mem_v))
-            return carry, (logits, logits_k, l2, nonfinite, latent_res, h_new)
+            return carry, (logits, logits_k, l2, nonfinite, latent_res, h_new, gate_mean, moe_stats)
 
         if self.remat:
             body = jax.checkpoint(body, prevent_cse=False)
         init = (reg0, logits_init, jnp.zeros((B,), bool), memory)
-        _, (logits_t, head_t, l2_t, nonfinite_t, latent_res_t, readout_latent_t) = jax.lax.scan(body, init, jnp.arange(T))
+        _, (logits_t, head_t, l2_t, nonfinite_t, latent_res_t, readout_latent_t, gate_mean_t, moe_stats_t) = jax.lax.scan(body, init, jnp.arange(T))
+        if self.reg_state_gate:
+            self.sow('intermediates', 'state_gate_t', gate_mean_t)
+        if self.moe_num_experts > 0:
+            moe_disp_t, moe_comb_t, moe_frac_t = moe_stats_t
+            self.sow('intermediates', 'moe_dispatch_ent_t', moe_disp_t)
+            self.sow('intermediates', 'moe_combine_ent_t', moe_comb_t)
+            self.sow('intermediates', 'moe_expert_frac_t', moe_frac_t)
 
         if self.policy_param == 'sum':
             csum = jnp.cumsum(logits_t, axis=0)

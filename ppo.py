@@ -127,6 +127,9 @@ class Args:
     num_registers: int = 8                # reg_mem: number of learned register tokens x_{1:N}
     reg_norm: bool = False                # reg_mem: apply rms_norm to carried registers x^(c+1) after each pass
     reg_cell_conv: bool = False           # reg_mem: add residual 3x3 SAME Conv + GELU on masked cell grid before encode_cell_kv
+    reg_state_gate: bool = False          # reg_mem: per-token scalar convex gate g(h) = sigmoid(u.w + b) on SA/CA/MLP residuals
+    moe_num_experts: int = 0              # reg_mem: >0 enables Puigcerver Soft MoE (E routed experts + 1 always-active shared expert)
+    moe_slots_per_expert: int = 1         # reg_mem (Soft MoE): slots per expert (total slots = E * slots_per_expert)
     reg_strat_type_dim: int = 0           # reg_mem: STRAT Type-subspace width d_T (0 = standard unstratified; 0 < d_T < d_model)
     reg_strat_v2t: bool = True            # reg_mem (STRAT): allow bounded tanh(V -> T) summary into the Type MLP
     num_blocks: int = 8                   # blocks of the multi_block baseline
@@ -777,6 +780,9 @@ def main(args: Args):
             null_mem_token=args.null_mem_token,
             reg_norm=args.reg_norm,
             reg_cell_conv=args.reg_cell_conv,
+            reg_state_gate=args.reg_state_gate,
+            moe_num_experts=args.moe_num_experts,
+            moe_slots_per_expert=args.moe_slots_per_expert,
             strat_type_dim=args.reg_strat_type_dim,
             strat_v2t=args.reg_strat_v2t,
         )
@@ -1030,6 +1036,18 @@ def main(args: Args):
                 match_final_t = jnp.mean((argmax_t[:-1] == argmax_t[-1:]).astype(jnp.float32), axis=-1)  # [T - 1]
                 halt_metrics.update({f'policy_argmax_flip/pass_{i + 2:02d}': flip_t[i] for i in range(T_passes - 1)})
                 halt_metrics.update({f'policy_argmax_match_final/pass_{i + 1:02d}': match_final_t[i] for i in range(T_passes - 1)})
+        if 'state_gate_t' in inter['intermediates']:  # reg_mem with --reg_state_gate
+            gt = jax.lax.stop_gradient(inter['intermediates']['state_gate_t'][0])  # [T, B]
+            halt_metrics.update({f'state_gate_mean/pass_{i + 1:02d}': jnp.mean(gt[i]) for i in range(gt.shape[0])})
+            halt_metrics.update({f'state_gate_std/pass_{i + 1:02d}': jnp.std(gt[i]) for i in range(gt.shape[0])})
+        if 'moe_dispatch_ent_t' in inter['intermediates']:  # reg_mem with --moe_num_experts > 0 (Puigcerver Soft MoE)
+            disp_m = jax.lax.stop_gradient(inter['intermediates']['moe_dispatch_ent_t'][0])  # [T]
+            comb_m = jax.lax.stop_gradient(inter['intermediates']['moe_combine_ent_t'][0])   # [T]
+            frac_m = jax.lax.stop_gradient(inter['intermediates']['moe_expert_frac_t'][0])   # [T, E]
+            mean_frac = jnp.mean(frac_m, axis=0)                                             # [E]
+            halt_metrics.update({f'moe_dispatch_ent/pass_{i + 1:02d}': disp_m[i] for i in range(disp_m.shape[0])})
+            halt_metrics.update({f'moe_combine_ent/pass_{i + 1:02d}': comb_m[i] for i in range(comb_m.shape[0])})
+            halt_metrics.update({f'moe_expert_frac/e{e:02d}': mean_frac[e] for e in range(mean_frac.shape[0])})
         policy_loss, v_loss, entropy_loss, approx_kl, approx_kl_action = ppo_terms(
             policy_dist, values, halt_log_prob,
             inter['intermediates']['halt_decision_log_probs'][0] if halt_clip == 'each' else None,
