@@ -780,9 +780,8 @@ class RegMemHaltActorValue(nn.Module):
 
         if sigmoid_head:
             c, lp_halt_t = self._halt(head_t, sig_next, halt_key, c, B, T, input_shape[:-1])
-        if self.halting:
-            self.sow('intermediates', 'policy_log_probs_t',
-                     (stable_softmax.log_softmax if self.stable_softmax else jax.nn.log_softmax)(logits_t))
+        self.sow('intermediates', 'policy_log_probs_t',
+                 (stable_softmax.log_softmax if self.stable_softmax else jax.nn.log_softmax)(logits_t))
 
         idx = c - 1
         sig_c = jnp.take_along_axis(sig_next.T, idx[:, None], axis=-1)[:, 0]

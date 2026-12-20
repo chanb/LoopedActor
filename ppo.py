@@ -1004,13 +1004,28 @@ def main(args: Args):
             prior_coef = args.halt_prior_coef * jnp.maximum(1.0 - progress, 0.0)
             halt_loss = halt_loss + prior_coef * prior_kl
             halt_metrics.update({'halt_prior_kl': prior_kl, 'halt_prior_coef': prior_coef})
-        if 'policy_kl_t' in inter['intermediates']:  # fprm_mem
+        if 'policy_kl_t' in inter['intermediates']:  # fprm_mem / reg_mem
             # Per-pass means, each in its own wandb section: log10 of the policy KL_i between passes i and i-1 (KL spans
             # decades, so the mean of the log) and the latent residual.
             log_kl = jnp.mean(jnp.log10(jnp.maximum(inter['intermediates']['policy_kl_t'][0], 0.0) + 1e-10), axis=-1)
             halt_metrics.update({f'halt_log10_kl/pass_{i + 1:02d}': log_kl[i] for i in range(log_kl.shape[0])})
             mean_res = jnp.mean(inter['intermediates']['latent_residual_t'][0], axis=-1)
             halt_metrics.update({f'latent_res/pass_{i + 1:02d}': mean_res[i] for i in range(mean_res.shape[0])})
+        if 'policy_log_probs_t' in inter['intermediates']:  # fprm_mem / reg_mem (uniform & variable)
+            # Distinguish distribution sharpening from genuine argmax action changes across compute passes.
+            lp_all = jax.lax.stop_gradient(inter['intermediates']['policy_log_probs_t'][0].astype(jnp.float32))  # [T, B, A]
+            p_all = jnp.exp(lp_all)
+            ent_t = jnp.mean(-jnp.sum(p_all * lp_all, axis=-1), axis=-1)          # [T]
+            max_p_t = jnp.mean(jnp.max(p_all, axis=-1), axis=-1)                  # [T]
+            argmax_t = jnp.argmax(lp_all, axis=-1)                                # [T, B]
+            T_passes = lp_all.shape[0]
+            halt_metrics.update({f'policy_entropy/pass_{i + 1:02d}': ent_t[i] for i in range(T_passes)})
+            halt_metrics.update({f'policy_max_prob/pass_{i + 1:02d}': max_p_t[i] for i in range(T_passes)})
+            if T_passes > 1:
+                flip_t = jnp.mean((argmax_t[1:] != argmax_t[:-1]).astype(jnp.float32), axis=-1)       # [T - 1]
+                match_final_t = jnp.mean((argmax_t[:-1] == argmax_t[-1:]).astype(jnp.float32), axis=-1)  # [T - 1]
+                halt_metrics.update({f'policy_argmax_flip/pass_{i + 2:02d}': flip_t[i] for i in range(T_passes - 1)})
+                halt_metrics.update({f'policy_argmax_match_final/pass_{i + 1:02d}': match_final_t[i] for i in range(T_passes - 1)})
         policy_loss, v_loss, entropy_loss, approx_kl, approx_kl_action = ppo_terms(
             policy_dist, values, halt_log_prob,
             inter['intermediates']['halt_decision_log_probs'][0] if halt_clip == 'each' else None,
