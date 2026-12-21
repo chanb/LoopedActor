@@ -195,6 +195,9 @@ class Args:
     halt_gae_lambda: Optional[float] = None  # halt_objective in ('sac', 'sql'): GAE lambda for the halting Q return target G (None = gae_lambda; 0.0 = 1-step TD target)
     halt_is_rho_max: float = 0.0          # halt_objective in ('sac', 'sql'): > 0 enables unbiased state-gated IS MSE for Q(halt | h_n) on min_iters <= n < c where max_a pi_n(a|s)/pi_c(a|s) <= this (0 = off, n == c only)
     halt_residual_grad: bool = False      # halt_objective in ('sac', 'sql'): omit stop_gradient on bootstrapped W_(n+1) in q_cont_loss (Bellman residual gradient)
+    halt_elliptical_beta: float = 0.0     # reg_mem + halt_objective='sql': >0 enables EMA LinUCB elliptical bonus beta * sqrt(phi^T (C_k + ridge I)^-1 phi) on rollout halting policy
+    halt_elliptical_ema: float = 0.99     # EMA decay rho for per-action feature covariances C_halt, C_cont
+    halt_elliptical_ridge: float = 1e-2   # ridge lambda in (C_k + lambda I)^-1
     halt_clip: str = 'joint'              # halt_objective='pg': PPO clip of one ratio over log p(path) + log pi_c(a|s) ('joint'),
                                           # or of pi_c(a|s) apart from p(path) as a whole ('path') or from each decision ('each')
     halt_prior_coef: float = 0.0          # 'sigmoid' halting: weight of KL(p_n || q) at every decision pass, decayed linearly
@@ -211,8 +214,10 @@ class Args:
     halt_adam_b1: float = 0.9             # 'sigmoid' halting: Adam beta_1 / beta_2 of the halting head (halt_linear) only;
     halt_adam_b2: float = 0.999           # the rest keeps optax's 0.9 / 0.999 (arXiv 2601.21739 suggests 0.99 / 0.99)
     freeze_except_halt: bool = False      # 'sigmoid' halting: zero the optimizer update for every param group except
-                                           # halt_linear - trains only the halting head, typically paired
+                                           # HALT_PARAMS - trains only the halting head, typically paired
                                            # with init_checkpoint pointed at a halting=False checkpoint
+    unfreeze_critic: bool = False         # with freeze_except_halt=True: also train the critic while keeping the actor frozen
+    reinit_critic: bool = False           # with init_checkpoint: keep fresh random init for 'critic' instead of loading from checkpoint (avoids loss of plasticity)
 
 
 @flax.struct.dataclass
@@ -223,6 +228,7 @@ class PPOTrainingState(TrainState):
     loss_scale: Any  # () float32, dynamic fp16 loss scale (unused unless compute_dtype=float16 and dynamic_loss_scale)
     loss_scale_good_steps: Any  # () int32, consecutive finite-gradient steps since the last scale change
     log_halt_threshold: Any  # () float32, log(halt_threshold) adapted by halt_thresh_es (constant otherwise)
+    halt_cov: Any  # [2, H, H] float32 EMA feature covariances (C_halt, C_cont) for reg_mem elliptical bonus (empty if off)
 
 
 class Transition(NamedTuple):
@@ -425,6 +431,26 @@ def sac_halt_losses(
     return pi_loss, q_loss, metrics
 
 
+def elliptical_cov_inv(halt_cov, ridge: float):
+    """(C_k + ridge * I)^-1 for k in (halt, continue), shape [2, H, H] float32."""
+    H = halt_cov.shape[-1]
+    eye = jnp.eye(H, dtype=jnp.float32)[None]
+    return jnp.linalg.inv(halt_cov.astype(jnp.float32) + ridge * eye)
+
+
+def update_elliptical_cov(halt_cov, phi_t, c, min_iters: int, ema: float):
+    """EMA update of per-action feature covariances C_halt, C_cont [2, H, H] from unit-norm phi_t [T, B, H]."""
+    T = phi_t.shape[0]
+    n = jnp.arange(1, T + 1)[:, None]
+    c_i = c.astype(jnp.int32)[None, :]
+    halt_m = (n == c_i).astype(jnp.float32)
+    cont_m = ((n >= min_iters) & (n < c_i)).astype(jnp.float32)
+    masks = jnp.stack([halt_m, cont_m], axis=0)  # [2, T, B]
+    counts = jnp.sum(masks, axis=(1, 2))         # [2]
+    cov_batch = jnp.einsum('ktb,tbi,tbj->kij', masks, phi_t, phi_t) / jnp.maximum(counts[:, None, None], 1.0)
+    return jnp.where(counts[:, None, None] > 0.0, ema * halt_cov + (1.0 - ema) * cov_batch, ema * halt_cov)
+
+
 def es_threshold_update(log_theta, eps, fitness, lr, log_min, log_max):
     """1-D ES update on log(halt_threshold) from per-env perturbations `eps` [B] and rollout `fitness` [B]."""
     f_std = jnp.std(fitness)
@@ -521,6 +547,8 @@ def make_inference_fn(actor_critic_network, stochastic_halt: bool = False):
                 halt_kw['halt_key'] = key_halt
             if params.get('halt_threshold') is not None:
                 halt_kw['halt_threshold'] = params['halt_threshold']
+            if params.get('halt_cov_inv') is not None and not deterministic:
+                halt_kw['halt_cov_inv'] = params['halt_cov_inv']
             (policy_dist, value), inter = actor_critic_network.apply(
                 params['policy'],
                 inputs,
@@ -566,6 +594,43 @@ def muon_labels(params):
     return jax.tree_util.tree_map_with_path(label, params)
 
 
+def merge_init_checkpoint(init_params, ckpt_params, reinit_critic: bool = False):
+    """Merge checkpoint parameter groups into freshly initialized params with strict structure/shape checks.
+
+    Groups present in `init_params` but absent from `ckpt_params` (e.g. newly added halting heads on a
+    halting=False checkpoint) keep their fresh initialization. When `reinit_critic=True`, `'critic'` is
+    skipped so the critic starts from fresh random initialization.
+    """
+    init_p = init_params['params']
+    ckpt_p = ckpt_params['params']
+    extra_keys = sorted(set(ckpt_p) - set(init_p))
+    if extra_keys:
+        raise ValueError(
+            f"init_checkpoint has unexpected param groups not in current model: {extra_keys} "
+            f"(model groups: {sorted(init_p)})"
+        )
+    merged = dict(init_p)
+    for k, ckpt_v in ckpt_p.items():
+        if reinit_critic and k == 'critic':
+            continue
+        init_v = init_p[k]
+        if jax.tree_util.tree_structure(ckpt_v) != jax.tree_util.tree_structure(init_v):
+            raise ValueError(
+                f"init_checkpoint param group {k!r} has mismatched pytree structure "
+                f"(checkpoint vs current model architecture flags)"
+            )
+        ckpt_leaves = jax.tree_util.tree_leaves(ckpt_v)
+        init_leaves = jax.tree_util.tree_leaves(init_v)
+        for idx, (cl, il) in enumerate(zip(ckpt_leaves, init_leaves)):
+            if cl.shape != il.shape or cl.dtype != il.dtype:
+                raise ValueError(
+                    f"init_checkpoint param group {k!r} leaf #{idx} mismatch: "
+                    f"checkpoint {(cl.shape, cl.dtype)} != model {(il.shape, il.dtype)}"
+                )
+        merged[k] = ckpt_v
+    return {'params': merged}
+
+
 def make_optimizer(args, init_params=None):
     """init_params is only needed (and required) when args.freeze_except_halt, weight_decay or the halting head's Adam
     betas are not the defaults - its pytree structure labels the halting head apart from every other param group."""
@@ -601,6 +666,18 @@ def make_optimizer(args, init_params=None):
         assert init_params is not None, "freeze_except_halt needs init_params to build the freeze mask"
         # optax.masked() passes ungated gradients through unchanged for mask=False leaves - not a freeze. Use
         # multi_transform instead: 'frozen' groups get optax.set_to_zero(), an actual zero update.
+        if args.unfreeze_critic:
+            freeze_labels = {'params': {
+                k: jax.tree_util.tree_map(
+                    lambda _: 'halt' if k in HALT_PARAMS else ('critic' if k == 'critic' else 'frozen'),
+                    v,
+                )
+                for k, v in init_params['params'].items()
+            }}
+            return optax.multi_transform(
+                {'halt': clip(halt_tx), 'critic': clip(trunk_tx), 'frozen': optax.set_to_zero()},
+                freeze_labels,
+            )
         return optax.multi_transform({'train': clip(halt_tx), 'frozen': optax.set_to_zero()}, labels('frozen'))
     if halt_betas or args.weight_decay > 0.0:  # the halting head gets its own Adam; clipping stays global over all params
         assert init_params is not None, "halt_adam_b1 / halt_adam_b2 / weight_decay need init_params to label the halting head"
@@ -685,6 +762,12 @@ def main(args: Args):
         f"halt_is_rho_max must be 0.0 (off) or >= 1.0 with halt_objective in ('sac', 'sql'), got halt_is_rho_max={args.halt_is_rho_max}, halt_objective={args.halt_objective!r}"
     assert args.policy_param != 'mix' or (stochastic_halt and args.halt_objective == 'pg'), \
         "policy_param='mix' needs act_iters=C:v with halt_criterion=sigmoid and halt_objective='pg'"
+    assert not args.unfreeze_critic or args.freeze_except_halt, \
+        "unfreeze_critic requires freeze_except_halt=True"
+    assert not args.reinit_critic or args.init_checkpoint, \
+        "reinit_critic requires init_checkpoint to be set"
+    assert not (args.freeze_except_halt and args.halt_head_grad), \
+        "freeze_except_halt requires --no-halt_head_grad (actor trunk is frozen)"
 
     # Initialize the actor-critic
     fprm_config = FPRMConfig(
@@ -714,6 +797,7 @@ def main(args: Args):
             halt_q_mlp=stochastic_halt and args.halt_objective in ('sac', 'sql') and args.halt_q_mlp,
             halt_soft_tau=args.halt_soft_tau,
             halt_q_tau_discount=args.discount_compute if (stochastic_halt and args.halt_objective == 'sql' and args.halt_q_disc_center) else 1.0,
+            halt_elliptical_beta=args.halt_elliptical_beta if (stochastic_halt and args.halt_objective == 'sql') else 0.0,
             halt_threshold=args.halt_threshold,
             halt_thresh_alpha=args.halt_thresh_alpha,
             halt_thresh_mod_max=args.halt_thresh_mod_max,
@@ -756,6 +840,7 @@ def main(args: Args):
             halt_q_mlp=stochastic_halt and args.halt_objective in ('sac', 'sql') and args.halt_q_mlp,
             halt_soft_tau=args.halt_soft_tau,
             halt_q_tau_discount=args.discount_compute if (stochastic_halt and args.halt_objective == 'sql' and args.halt_q_disc_center) else 1.0,
+            halt_elliptical_beta=args.halt_elliptical_beta if (stochastic_halt and args.halt_objective == 'sql') else 0.0,
             halt_threshold=args.halt_threshold,
             halt_thresh_alpha=args.halt_thresh_alpha,
             halt_thresh_mod_max=args.halt_thresh_mod_max,
@@ -806,12 +891,19 @@ def main(args: Args):
     init_normalizer = running_statistics.init_state((obs_size + goal_size,))
     if args.init_checkpoint:
         ckpt_params, ckpt_normalizer = load_params(args.init_checkpoint)
-        # Overwrite every param group the checkpoint has; a group it lacks (e.g. the sigmoid halting head's halt_linear on a
-        # halting=False checkpoint) stays at its fresh init above.
-        merged = dict(init_params['params'])
-        merged.update(ckpt_params['params'])
-        init_params = {'params': merged}
+        init_params = merge_init_checkpoint(init_params, ckpt_params, reinit_critic=args.reinit_critic)
         init_normalizer = ckpt_normalizer
+
+    use_elliptical = (
+        args.architecture == 'reg_mem'
+        and stochastic_halt
+        and args.halt_objective == 'sql'
+        and args.halt_elliptical_beta > 0.0
+    )
+    init_halt_cov = (
+        jnp.zeros((2, args.fprm_d_model, args.fprm_d_model), dtype=jnp.float32)
+        if use_elliptical else jnp.zeros((0,), dtype=jnp.float32)
+    )
 
     training_state = PPOTrainingState.create(
         apply_fn=None,
@@ -822,6 +914,7 @@ def main(args: Args):
         loss_scale=jnp.asarray(args.loss_scale_init, jnp.float32),
         loss_scale_good_steps=jnp.zeros((), jnp.int32),
         log_halt_threshold=jnp.log(jnp.asarray(args.halt_threshold, jnp.float32)),
+        halt_cov=init_halt_cov,
     )
     make_policy = make_inference_fn(actor_critic_network, stochastic_halt)
 
@@ -878,6 +971,7 @@ def main(args: Args):
             'policy': training_state.params,
             'normalizer': None,
             'halt_threshold': theta_b,
+            'halt_cov_inv': elliptical_cov_inv(training_state.halt_cov, args.halt_elliptical_ridge) if use_elliptical else None,
         })
 
         env_state, data = generate_unroll(
@@ -895,7 +989,7 @@ def main(args: Args):
 
         return training_state, env_state, data, es_eps
 
-    def compute_ppo_loss(params, normalizer_params, data, rng, progress):
+    def compute_ppo_loss(params, normalizer_params, data, rng, progress, halt_cov=None):
         data, value_targets, advantages, halt_value_targets = data
 
         sac_halt = stochastic_halt and args.halt_objective in ('sac', 'sql')
@@ -911,6 +1005,8 @@ def main(args: Args):
         def ppo_terms(policy_dist, baseline, halt_log_prob=0.0, halt_decision_log_probs=None):
             # Policy function loss (stochastic halting: joint log p(c|s) + log pi_c(a|s))
             target_pi_log_probs = policy_dist.log_prob(data.action)
+            if args.freeze_except_halt:
+                target_pi_log_probs = jax.lax.stop_gradient(target_pi_log_probs)
             target_action_log_probs = target_pi_log_probs + halt_log_prob
             if halt_clip == 'joint':
                 policy_loss = -jnp.mean(surrogate(target_action_log_probs - behaviour_action_log_probs))
@@ -926,9 +1022,13 @@ def main(args: Args):
                     policy_loss -= jnp.mean(jnp.sum(jnp.where(dec, s_dec, 0.0), axis=-1))
 
             v_loss = value_loss(baseline, value_targets)
+            if args.freeze_except_halt and not args.unfreeze_critic:
+                v_loss = jax.lax.stop_gradient(v_loss)
 
             # Entropy loss
             entropy = jnp.mean(policy_dist.entropy())
+            if args.freeze_except_halt:
+                entropy = jax.lax.stop_gradient(entropy)
             entropy_loss = args.entropy_cost * -entropy
 
             # k3 estimator of KL(behaviour || target), Schulman (2020): of the joint (c, a) policy, and of the action
@@ -1056,9 +1156,21 @@ def main(args: Args):
 
         think_iters = inter['intermediates']['fp_iterations'][0]
 
+        new_halt_cov = halt_cov
+        if use_elliptical and 'halt_phi_t' in inter['intermediates']:
+            phi_t = jax.lax.stop_gradient(inter['intermediates']['halt_phi_t'][0].astype(jnp.float32))
+            c_el = data.extras['policy_extras']['compute_time'].astype(jnp.int32)
+            cov_inv = elliptical_cov_inv(halt_cov, args.halt_elliptical_ridge)
+            quad = jnp.einsum('tbi,kij,tbj->tbk', phi_t, cov_inv, phi_t)
+            bon = args.halt_elliptical_beta * jnp.sqrt(jnp.maximum(quad, 0.0))
+            halt_metrics['halt_ellip_bonus_halt'] = jnp.mean(bon[..., 0])
+            halt_metrics['halt_ellip_bonus_cont'] = jnp.mean(bon[..., 1])
+            halt_metrics['halt_ellip_bonus_diff'] = jnp.mean(bon[..., 1] - bon[..., 0])
+            new_halt_cov = update_elliptical_cov(halt_cov, phi_t, c_el, args.min_think_iters, args.halt_elliptical_ema)
+
         total_loss = policy_loss + v_loss + entropy_loss + halt_loss
 
-        return total_loss, {
+        return total_loss, ({
             **halt_metrics,
             'total_loss': total_loss,
             'policy_loss': policy_loss,
@@ -1070,7 +1182,7 @@ def main(args: Args):
             # Mean predicted value vs. mean (lambda-return) target.
             'value_mean': jnp.mean(values),
             'value_target_mean': jnp.mean(value_targets),
-        }
+        }, new_halt_cov)
 
     use_loss_scale = args.compute_dtype == 'float16' and args.dynamic_loss_scale
 
@@ -1088,22 +1200,24 @@ def main(args: Args):
                     loss, aux = compute_ppo_loss(*a)
                     return loss * scale, aux
 
-                (_, metrics), grads = jax.value_and_grad(scaled_loss, has_aux=True)(
-                    training_state.params, None, data, key_loss, progress(training_state)
+                (_, (metrics, new_halt_cov)), grads = jax.value_and_grad(scaled_loss, has_aux=True)(
+                    training_state.params, None, data, key_loss, progress(training_state), training_state.halt_cov
                 )
                 grads = jax.tree_util.tree_map(lambda g: g / scale, grads)
                 finite = jnp.all(jnp.stack([jnp.all(jnp.isfinite(g)) for g in jax.tree_util.tree_leaves(grads)]))
                 # Zero a nonfinite gradient so the (discarded) update below stays finite.
                 grads = jax.tree_util.tree_map(lambda g: jnp.where(finite, g, 0.0), grads)
             else:
-                (_, metrics), grads = jax.value_and_grad(compute_ppo_loss, has_aux=True)(
-                    training_state.params, None, data, key_loss, progress(training_state)
+                (_, (metrics, new_halt_cov)), grads = jax.value_and_grad(compute_ppo_loss, has_aux=True)(
+                    training_state.params, None, data, key_loss, progress(training_state), training_state.halt_cov
                 )
             grad_norm = optax.global_norm(grads)  # pre-clip
             metrics['grad_norm'] = grad_norm
             if args.max_grad_norm > 0.0:
                 metrics['grad_clip_frac'] = (grad_norm > args.max_grad_norm).astype(jnp.float32)
             new_training_state = training_state.apply_gradients(grads=grads)
+            if use_elliptical:
+                new_training_state = new_training_state.replace(halt_cov=new_halt_cov)
             if use_loss_scale:
                 # Skip the update on a nonfinite gradient and halve the scale; double it after loss_scale_period
                 # consecutive finite steps.
@@ -1221,6 +1335,37 @@ def main(args: Args):
             lambda c: (c[3] < args.num_epochs_per_rollout) & ~c[2], _epoch,
             (training_state, key_sgd, jnp.zeros((), bool), 0, 0, zero_metrics))
         metrics = jax.tree_util.tree_map(lambda s: s / n, metric_sum)
+        if args.variable_budget and not args.freeze_except_halt and 'core' in training_state.params['params']:
+            # Once per rollout (<1.5% overhead): measure cosine similarity between actor core gradients
+            # on c == 1 transitions vs c > 1 transitions to directly test multi-pass gradient interference.
+            mb_data, _, mb_adv, _ = minibatch
+            mb_c = mb_data.extras['policy_extras']['compute_time'].astype(jnp.int32)
+            mb_mu_lp = mb_data.extras['policy_extras']['action_log_prob']
+
+            def _masked_actor_loss(p, mask):
+                dist, _ = actor_critic_network.apply(p, mb_data.observation, None, halt_steps=mb_c)
+                log_rho = dist.log_prob(mb_data.action) - mb_mu_lp
+                rho = jnp.exp(log_rho)
+                surr = jnp.minimum(
+                    rho * mb_adv,
+                    jnp.clip(rho, 1.0 - args.clipping_epsilon, 1.0 + args.clipping_epsilon) * mb_adv,
+                )
+                ent = dist.entropy()
+                m_f = mask.astype(jnp.float32)
+                denom = jnp.maximum(jnp.sum(m_f), 1.0)
+                return -jnp.sum(m_f * (surr + args.entropy_cost * ent)) / denom
+
+            g1 = jax.grad(_masked_actor_loss)(training_state.params, mb_c == 1)['params']['core']
+            g2 = jax.grad(_masked_actor_loss)(training_state.params, mb_c > 1)['params']['core']
+            leaves1 = jax.tree_util.tree_leaves(g1)
+            leaves2 = jax.tree_util.tree_leaves(g2)
+            dot = sum(jnp.sum(a.astype(jnp.float32) * b.astype(jnp.float32)) for a, b in zip(leaves1, leaves2))
+            n1 = jnp.sqrt(sum(jnp.sum(a.astype(jnp.float32) ** 2) for a in leaves1))
+            n2 = jnp.sqrt(sum(jnp.sum(b.astype(jnp.float32) ** 2) for b in leaves2))
+            metrics['grad_cos_c1_vs_cgt1'] = jnp.where((n1 > 1e-12) & (n2 > 1e-12), dot / (n1 * n2 + 1e-12), 0.0)
+            metrics['grad_norm_core_c1'] = n1
+            metrics['grad_norm_core_cgt1'] = n2
+            metrics['frac_c1'] = jnp.mean((mb_c == 1).astype(jnp.float32))
         if args.target_kl > 0.0:
             metrics['kl_stop_frac'] = 1.0 - n / num_updates
         if use_thresh_es:

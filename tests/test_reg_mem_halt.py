@@ -467,6 +467,158 @@ def test_reg_mem_soft_moe(slots_per_expert):
     assert float(jnp.linalg.norm(mlp_g['experts_down'])) > 0.0
 
 
+@pytest.mark.parametrize('strat_v2t', [False, True])
+def test_reg_mem_strat_soft_moe(strat_v2t):
+    """Verify STRAT + Puigcerver Soft MoE: finiteness, Muon/Adam routing, and strict V->T/routing isolation."""
+    from models.reg_mem_halt import encode_cell_kv, reg_mem_step
+
+    key = jax.random.PRNGKey(888)
+    obs = _make_maze_obs(key, B=2, m=5, n=5, active_k=3)
+    d_model, d_T, nh = 64, 32, 4
+    cfg = FPRMConfig(
+        d_model=d_model, num_heads=nh, num_layers=1, expansion=4.0, mlp_round_to=64,
+        residual_scaling=False, xsa=True, ssmax=True, compute_dtype='float32',
+    )
+    model = _make_model(
+        m=5, n=5, config=cfg, num_registers=4, max_think_iters=3, halting=True,
+        strat_type_dim=d_T, strat_v2t=strat_v2t, moe_num_experts=4, moe_slots_per_expert=1,
+    )
+    params = model.init(key, obs)
+
+    # 1. Shared STRAT 2-D kernels -> Muon; phi & 3-D stacked experts -> Adam
+    mlp_lbl = muon_labels(params)['params']['core']['block_0']['mlp']
+    assert mlp_lbl['t_up_proj']['kernel'] == 'muon'
+    assert mlp_lbl['v_val_proj']['kernel'] == 'muon'
+    assert mlp_lbl['phi'] == 'adam'
+    assert mlp_lbl['experts_t_up'] == 'adam'
+    assert mlp_lbl['experts_v_val'] == 'adam'
+
+    # 2. Full forward/backward finiteness & MoE diagnostics
+    def loss_fn(p):
+        (dist, val), inter = model.apply(p, obs, halt_steps=jnp.array([3, 3]), mutable=['intermediates'])
+        return -jnp.mean(dist.log_prob(jnp.zeros((2,), jnp.int32))) + jnp.mean(val ** 2), inter
+
+    (loss, inter), grads = jax.value_and_grad(loss_fn, has_aux=True)(params)
+    assert jnp.isfinite(loss)
+    assert all(bool(jnp.all(jnp.isfinite(g))) for g in jax.tree_util.tree_leaves(grads))
+    mlp_g = grads['params']['core']['block_0']['mlp']
+    assert float(jnp.linalg.norm(mlp_g['phi'])) > 0.0
+    assert float(jnp.linalg.norm(mlp_g['experts_t_up'])) > 0.0
+    assert float(jnp.linalg.norm(mlp_g['experts_v_val'])) > 0.0
+
+    # 3. Strict V->T/routing isolation when strat_v2t=False
+    p = params['params']
+    cells = obs.reshape(2, 25, 4) @ p['cell_projection']['kernel'] + p['cell_projection']['bias']
+    cell_mask = obs.reshape(2, 25, 4)[..., -1] > 0.5
+    cell_k, cell_v = encode_cell_kv(p['core'], cells, (5, 5), cfg, rope=True, strat_type_dim=d_T)
+    x_reg = jax.random.normal(key, (2, 4, d_model))
+    reg0 = jax.random.normal(jax.random.PRNGKey(889), (2, 4, d_model))
+    mem_k = jnp.zeros((1, 2, 5, nh, d_T // nh), jnp.float32)
+    mem_v = jnp.zeros((1, 2, 5, nh, d_model // nh), jnp.float32)
+    mem_valid = jnp.array([True, False, False, False, False])
+
+    def type_scalar(xr):
+        x_next, (yk, _) = reg_mem_step(
+            p['core'], xr, reg0, cell_k, cell_v, cell_mask, mem_k, mem_v, mem_valid, cfg,
+            strat_type_dim=d_T, strat_v2t=strat_v2t, moe_num_experts=4,
+        )
+        return jnp.sum(x_next[..., :d_T] ** 2) + jnp.sum(yk ** 2)
+
+    g_xr = jax.grad(type_scalar)(x_reg)
+    assert float(jnp.linalg.norm(g_xr[..., :d_T])) > 0.0
+    if not strat_v2t:
+        assert float(jnp.linalg.norm(g_xr[..., d_T:])) == 0.0
+    else:
+        assert float(jnp.linalg.norm(g_xr[..., d_T:])) > 0.0
+
+
+def test_reg_mem_elliptical_bonus():
+    """Verify per-action EMA elliptical bonus for reg_mem SQL halting:
+    unit-norm phi_t, EMA covariance update, rollout-only bonus shifting toward continue
+    on collapsed c=1 states, and zero leakage into deterministic eval or Bellman halt_q_t.
+    """
+    from ppo import elliptical_cov_inv, update_elliptical_cov
+
+    key = jax.random.PRNGKey(999)
+    B, T, d_model = 4, 4, 64
+    obs = _make_maze_obs(key, B=B, m=5, n=5, active_k=3)
+    cfg = FPRMConfig(
+        d_model=d_model, num_heads=4, num_layers=1, expansion=4.0, mlp_round_to=64,
+        residual_scaling=False, xsa=True, ssmax=True, compute_dtype='float32',
+    )
+    model = _make_model(
+        m=5, n=5, config=cfg, num_registers=4, max_think_iters=T, min_think_iters=1,
+        halting=True, halt_criterion='sigmoid', halt_q_head=True, halt_q_policy=True,
+        halt_q_mlp=False, halt_soft_tau=0.05, halt_q_tau_discount=0.95,
+        halt_elliptical_beta=0.1,
+    )
+    params = model.init(key, obs)
+
+    # 1. Sown halt_phi_t has shape [T, B, H] and unit L2 norm
+    _, inter0 = model.apply(params, obs, halt_steps=jnp.ones((B,), jnp.int32), mutable=['intermediates'])
+    phi_t = inter0['intermediates']['halt_phi_t'][0]
+    assert phi_t.shape == (T, B, d_model)
+    np.testing.assert_allclose(jnp.linalg.norm(phi_t, axis=-1), jnp.ones((T, B)), atol=1e-5)
+
+    # 2. Simulate collapse to c=1: C_halt accumulates mass, C_cont stays 0 -> continue bonus > halt bonus
+    halt_cov = jnp.zeros((2, d_model, d_model), jnp.float32)
+    c_collapse = jnp.ones((B,), jnp.int32)
+    for _ in range(5):
+        halt_cov = update_elliptical_cov(halt_cov, phi_t, c_collapse, min_iters=1, ema=0.9)
+    assert float(jnp.trace(halt_cov[0])) > 0.0
+    assert float(jnp.trace(halt_cov[1])) == 0.0
+
+    cov_inv = elliptical_cov_inv(halt_cov, ridge=1e-2)
+    assert cov_inv.shape == (2, d_model, d_model)
+    bonus = jnp.sqrt(jnp.maximum(jnp.einsum('tbi,kij,tbj->tbk', phi_t, cov_inv, phi_t), 0.0))
+    assert bool(jnp.all(bonus[0, :, 1] > bonus[0, :, 0] + 1e-2))
+
+    # 3. Stochastic rollout applies bonus to halt_step_log_probs (toward continue) without touching halt_q_t
+    hk = jax.random.PRNGKey(1001)
+    _, inter_no = model.apply(params, obs, halt_key=hk, halt_cov_inv=None, mutable=['intermediates'])
+    _, inter_el = model.apply(params, obs, halt_key=hk, halt_cov_inv=cov_inv, mutable=['intermediates'])
+    np.testing.assert_allclose(
+        inter_el['intermediates']['halt_q_t'][0],
+        inter_no['intermediates']['halt_q_t'][0],
+        atol=1e-6,
+    )
+    p_cont_no = jnp.exp(inter_no['intermediates']['halt_step_log_probs'][0][0, :, 1])
+    p_cont_el = jnp.exp(inter_el['intermediates']['halt_step_log_probs'][0][0, :, 1])
+    assert bool(jnp.all(p_cont_el > p_cont_no + 1e-3))
+
+    # 4. Deterministic eval (halt_key=None) completely ignores halt_cov_inv
+    (dist_no, val_no), inter_det_no = model.apply(
+        params, obs, halt_key=None, halt_cov_inv=None, mutable=['intermediates'])
+    (dist_el, val_el), inter_det_el = model.apply(
+        params, obs, halt_key=None, halt_cov_inv=cov_inv, mutable=['intermediates'])
+    np.testing.assert_allclose(dist_el.logits, dist_no.logits, atol=1e-6)
+    np.testing.assert_allclose(val_el, val_no, atol=1e-6)
+    np.testing.assert_allclose(
+        inter_det_el['intermediates']['halt_step_log_probs'][0],
+        inter_det_no['intermediates']['halt_step_log_probs'][0],
+        atol=1e-6,
+    )
+
+    # 5. Mixed c updates both C_halt and C_cont, keeping matrices finite & symmetric
+    c_mixed = jnp.array([1, 2, 3, 4], jnp.int32)
+    halt_cov2 = update_elliptical_cov(halt_cov, phi_t, c_mixed, min_iters=1, ema=0.9)
+    assert float(jnp.trace(halt_cov2[0])) > 0.0
+    assert float(jnp.trace(halt_cov2[1])) > 0.0
+    np.testing.assert_allclose(halt_cov2, jnp.swapaxes(halt_cov2, -1, -2), atol=1e-6)
+
+    # 6. Gradients are finite when elliptical bonus is enabled
+    def loss_fn(p):
+        (dist, val), _ = model.apply(
+            p, obs, halt_key=hk, halt_cov_inv=cov_inv, mutable=['intermediates'])
+        return -jnp.mean(dist.log_prob(jnp.zeros((B,), jnp.int32))) + jnp.mean(val ** 2)
+
+    loss, grads = jax.value_and_grad(loss_fn)(params)
+    assert jnp.isfinite(loss)
+    assert all(bool(jnp.all(jnp.isfinite(g))) for g in jax.tree_util.tree_leaves(grads))
+
+
+
+
 
 
 

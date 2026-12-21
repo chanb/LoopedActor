@@ -219,6 +219,30 @@ class RegMemMLP(nn.Module):
         else:
             t_in = x_t
             t_in_dim = d_T
+        if self.moe_num_experts > 0:
+            d_exp_t = max(inter_t // 2, 1)
+            d_exp_v = max(inter_v // 2, 1)
+            E = self.moe_num_experts
+            P_s = self.moe_slots_per_expert
+            # Always-active shared STRAT expert (2-D kernels -> Muon)
+            yt = nn.Dense(d_exp_t, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(t_in_dim)), dtype=cdt, name='t_up_proj')(t_in)
+            ot = nn.Dense(d_T, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(d_exp_t)), dtype=cdt, name='t_down_proj')(yt)
+            g = nn.Dense(
+                d_exp_v, use_bias=True, kernel_init=trunc_normal_init(1.0 / math.sqrt(d_T)),
+                bias_init=nn.initializers.zeros, dtype=cdt, name='v_gate_proj',
+            )(x_t)
+            u = nn.Dense(d_exp_v, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(d_V)), dtype=cdt, name='v_val_proj')(x_v)
+            ov = nn.Dense(d_V, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(d_exp_v)), dtype=cdt, name='v_down_proj')(g * u)
+            # Strict Type-only Soft MoE routing (phi [d_T, E, P_s]) + stacked STRAT experts (Adam)
+            _ = self.param('phi', trunc_normal_init(1.0 / math.sqrt(d_T)), (d_T, E, P_s))
+            _ = self.param('phi_scale', nn.initializers.ones, (1,))
+            _ = self.param('experts_t_up', trunc_normal_init(1.0 / math.sqrt(t_in_dim)), (E, t_in_dim, d_exp_t))
+            _ = self.param('experts_t_down', trunc_normal_init(1.0 / math.sqrt(d_exp_t)), (E, d_exp_t, d_T))
+            _ = self.param('experts_v_gate', trunc_normal_init(1.0 / math.sqrt(d_T)), (E, d_T, d_exp_v))
+            _ = self.param('experts_v_gate_b', nn.initializers.zeros, (E, 1, d_exp_v))
+            _ = self.param('experts_v_val', trunc_normal_init(1.0 / math.sqrt(d_V)), (E, d_V, d_exp_v))
+            _ = self.param('experts_v_down', trunc_normal_init(1.0 / math.sqrt(d_exp_v)), (E, d_exp_v, d_V))
+            return jnp.concatenate([ot, ov], axis=-1)
         yt = nn.Dense(inter_t, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(t_in_dim)), dtype=cdt, name='t_up_proj')(t_in)
         ot = nn.Dense(d_T, use_bias=False, kernel_init=trunc_normal_init(1.0 / math.sqrt(inter_t)), dtype=cdt, name='t_down_proj')(yt)
         g = nn.Dense(
@@ -270,6 +294,68 @@ def _soft_moe_mlp(mp, x, eps: float = 1e-6):
     expert_frac = jnp.mean(jnp.sum(C, axis=-1), axis=(0, 1))  # [E], sums to 1
     return (
         y_shared + y_routed,
+        jax.lax.stop_gradient(dispatch_ent),
+        jax.lax.stop_gradient(combine_ent),
+        jax.lax.stop_gradient(expert_frac),
+    )
+
+
+def _strat_soft_moe_mlp(mp, nt, nv, strat_v2t: bool, eps: float = 1e-6):
+    """STRAT-compatible Puigcerver Soft MoE + 1 always-active shared STRAT expert.
+
+    Dispatch D and combine C are computed strictly from L2-normalized Type tokens `nt`
+    (preserving exact V->T and V->routing isolation when strat_v2t=False).
+    Returns (mlp_t [B, N, d_T], mlp_v [B, N, d_V], dispatch_ent (), combine_ent (), expert_frac [E]).
+    """
+    cdt = nt.dtype
+    B, N, _ = nt.shape
+    if strat_v2t:
+        v_sum = jnp.tanh(nv @ mp['v2t_proj']['kernel'].astype(cdt))
+        t_in = jnp.concatenate([nt, v_sum], axis=-1)
+    else:
+        t_in = nt
+
+    # 1. Always-active shared STRAT expert
+    shared_t = jax.nn.gelu(t_in @ mp['t_up_proj']['kernel'].astype(cdt)) @ mp['t_down_proj']['kernel'].astype(cdt)
+    gate_logits = nt @ mp['v_gate_proj']['kernel'].astype(cdt) + mp['v_gate_proj']['bias'].astype(cdt)
+    gate = jax.nn.sigmoid(gate_logits.astype(jnp.float32)).astype(cdt)
+    shared_v = (gate * (nv @ mp['v_val_proj']['kernel'].astype(cdt))) @ mp['v_down_proj']['kernel'].astype(cdt)
+
+    # 2. Strict Type-only Soft MoE routing (in fp32)
+    nt32 = nt.astype(jnp.float32)
+    phi32 = mp['phi'].astype(jnp.float32)  # [d_T, E, P_s]
+    nt_norm = nt32 * jax.lax.rsqrt(jnp.maximum(jnp.sum(nt32 * nt32, axis=-1, keepdims=True), eps * eps))
+    phi_norm = phi32 * jax.lax.rsqrt(jnp.maximum(jnp.sum(phi32 * phi32, axis=0, keepdims=True), eps * eps))
+    logits = mp['phi_scale'].astype(jnp.float32) * jnp.einsum('bnt,tep->bnep', nt_norm, phi_norm)  # [B, N, E, P_s]
+
+    D = jax.nn.softmax(logits, axis=1)  # [B, N, E, P_s]
+    E, P_s = logits.shape[2], logits.shape[3]
+    C = jax.nn.softmax(logits.reshape(B, N, E * P_s), axis=-1).reshape(B, N, E, P_s)
+    D_c, C_c = D.astype(cdt), C.astype(cdt)
+
+    # 3. Dispatch Type & Value into slots, run partitioned STRAT experts, combine back with C
+    t_in_slots = jnp.einsum('bnep,bnt->bept', D_c, t_in)
+    nt_slots = jnp.einsum('bnep,bnt->bept', D_c, nt)
+    nv_slots = jnp.einsum('bnep,bnv->bepv', D_c, nv)
+
+    ht_slots = jax.nn.gelu(jnp.einsum('bept,etd->bepd', t_in_slots, mp['experts_t_up'].astype(cdt)))
+    yt_slots = jnp.einsum('bepd,edt->bept', ht_slots, mp['experts_t_down'].astype(cdt))
+
+    gv_logits = jnp.einsum('bept,etd->bepd', nt_slots, mp['experts_v_gate'].astype(cdt)) + mp['experts_v_gate_b'].astype(cdt)
+    gv = jax.nn.sigmoid(gv_logits.astype(jnp.float32)).astype(cdt)
+    uv = jnp.einsum('bepv,evd->bepd', nv_slots, mp['experts_v_val'].astype(cdt))
+    yv_slots = jnp.einsum('bepd,edv->bepv', gv * uv, mp['experts_v_down'].astype(cdt))
+
+    mlp_t = shared_t + jnp.einsum('bnep,bept->bnt', C_c, yt_slots)
+    mlp_v = shared_v + jnp.einsum('bnep,bepv->bnv', C_c, yv_slots)
+
+    dispatch_ent = -jnp.mean(jnp.sum(D * jnp.log(jnp.maximum(D, 1e-10)), axis=1))
+    C_flat = C.reshape(B, N, E * P_s)
+    combine_ent = -jnp.mean(jnp.sum(C_flat * jnp.log(jnp.maximum(C_flat, 1e-10)), axis=-1))
+    expert_frac = jnp.mean(jnp.sum(C, axis=-1), axis=(0, 1))
+    return (
+        mlp_t,
+        mlp_v,
         jax.lax.stop_gradient(dispatch_ent),
         jax.lax.stop_gradient(combine_ent),
         jax.lax.stop_gradient(expert_frac),
@@ -568,20 +654,27 @@ def reg_mem_step(
                 h_t = a1_t * h_t + b1_t * ca_out_t
                 h_v = a1_v * h_v + b1_v * ca_out_v
 
-            # 3. Stratified MLP: Type GELU MLP (+ optional bounded tanh V->T) + Type-gated Value Sigmoid-GLU
+            # 3. Stratified MLP (dense or Type-routed Puigcerver Soft MoE + shared STRAT expert)
             mp = p['mlp']
             nt = rms_norm(h_t, cfg.rms_norm_eps).astype(cdt)
             nv = rms_norm(h_v, cfg.rms_norm_eps).astype(cdt)
-            if strat_v2t:
-                v_sum = jnp.tanh(nv @ mp['v2t_proj']['kernel'].astype(cdt))
-                t_in = jnp.concatenate([nt, v_sum], axis=-1)
+            if moe_num_experts > 0:
+                mlp_t, mlp_v, m_disp, m_comb, m_frac = _strat_soft_moe_mlp(mp, nt, nv, strat_v2t)
+                if return_moe:
+                    moe_disp_list.append(m_disp)
+                    moe_comb_list.append(m_comb)
+                    moe_frac_list.append(m_frac)
             else:
-                t_in = nt
-            mlp_t = jax.nn.gelu(t_in @ mp['t_up_proj']['kernel'].astype(cdt)) @ mp['t_down_proj']['kernel'].astype(cdt)
-            gate_logits = nt @ mp['v_gate_proj']['kernel'].astype(cdt) + mp['v_gate_proj']['bias'].astype(cdt)
-            gate = jax.nn.sigmoid(gate_logits.astype(jnp.float32)).astype(cdt)
-            val_h = nv @ mp['v_val_proj']['kernel'].astype(cdt)
-            mlp_v = (gate * val_h) @ mp['v_down_proj']['kernel'].astype(cdt)
+                if strat_v2t:
+                    v_sum = jnp.tanh(nv @ mp['v2t_proj']['kernel'].astype(cdt))
+                    t_in = jnp.concatenate([nt, v_sum], axis=-1)
+                else:
+                    t_in = nt
+                mlp_t = jax.nn.gelu(t_in @ mp['t_up_proj']['kernel'].astype(cdt)) @ mp['t_down_proj']['kernel'].astype(cdt)
+                gate_logits = nt @ mp['v_gate_proj']['kernel'].astype(cdt) + mp['v_gate_proj']['bias'].astype(cdt)
+                gate = jax.nn.sigmoid(gate_logits.astype(jnp.float32)).astype(cdt)
+                val_h = nv @ mp['v_val_proj']['kernel'].astype(cdt)
+                mlp_v = (gate * val_h) @ mp['v_down_proj']['kernel'].astype(cdt)
             if state_gate:
                 g_mlp = _scalar_gate(jnp.concatenate([nt, nv], axis=-1), p['mlp_gate_w'], p['mlp_gate_b'])
                 h_t = (1.0 - g_mlp) * h_t + g_mlp * mlp_t
@@ -647,6 +740,7 @@ class RegMemHaltActorValue(nn.Module):
     halt_q_mlp: bool = False
     halt_soft_tau: float = 1e-3
     halt_q_tau_discount: float = 1.0
+    halt_elliptical_beta: float = 0.0  # >0: EMA LinUCB elliptical bonus beta * sqrt(phi^T C_k^{-1} phi) on rollout SQL halting policy
     halt_threshold: float = 1e-3
     halt_thresh_alpha: float = 2.0
     halt_thresh_mod_max: float = 3.0
@@ -710,7 +804,6 @@ class RegMemHaltActorValue(nn.Module):
         check_tokenizer(self.tokenizer, self.action_head, self.obs_channels)
         _check_strat_dims(self.config, self.strat_type_dim, self.cell_rope)
         if self.moe_num_experts > 0:
-            assert self.strat_type_dim == 0, "moe_num_experts > 0 is not supported with strat_type_dim > 0"
             assert self.moe_slots_per_expert >= 1, f"moe_slots_per_expert must be >= 1, got {self.moe_slots_per_expert}"
         self.cell_projection = nn.Dense(H)
         if self.reg_cell_conv:
@@ -755,7 +848,7 @@ class RegMemHaltActorValue(nn.Module):
             tokenizer=self.tokenizer, tokenizer_conv_features=self.tokenizer_conv_features,
         )
 
-    def __call__(self, x, normalizer_params=None, halt_key=None, halt_steps=None, halt_threshold=None):
+    def __call__(self, x, normalizer_params=None, halt_key=None, halt_steps=None, halt_threshold=None, halt_cov_inv=None):
         _, value = self.critic(x, normalizer_params)
         raw_x_flat = x.reshape(-1, x.shape[-1])
         if normalizer_params is not None:
@@ -933,6 +1026,10 @@ class RegMemHaltActorValue(nn.Module):
 
         if sigmoid_head and self.halt_q_head:
             q_in = gate_trunk_grad(_strat_rms_norm(readout_latent_t, self.strat_type_dim, cfg.rms_norm_eps).astype(jnp.float32))
+            if self.halt_elliptical_beta > 0.0:
+                phi_raw = jax.lax.stop_gradient(q_in)
+                phi_t = phi_raw * jax.lax.rsqrt(jnp.maximum(jnp.sum(phi_raw * phi_raw, axis=-1, keepdims=True), 1e-12))
+                self.sow('intermediates', 'halt_phi_t', phi_t)
 
             def _eval_q(hidden_name, linear_name):
                 h_q = q_in
@@ -951,7 +1048,12 @@ class RegMemHaltActorValue(nn.Module):
             else:
                 q_pol = q_t
             if self.halt_q_policy:
-                tau_n = self.halt_soft_tau * (self.halt_q_tau_discount ** jnp.arange(T, dtype=jnp.float32))[:, None, None]
+                d_pow_n = (self.halt_q_tau_discount ** jnp.arange(T, dtype=jnp.float32))[:, None, None]
+                tau_n = self.halt_soft_tau * d_pow_n
+                if self.halt_elliptical_beta > 0.0 and halt_cov_inv is not None and halt_key is not None:
+                    quad = jnp.einsum('tbi,kij,tbj->tbk', phi_t, halt_cov_inv.astype(jnp.float32), phi_t)
+                    ellip_bonus = self.halt_elliptical_beta * d_pow_n * jnp.sqrt(jnp.maximum(quad, 0.0))
+                    q_pol = q_pol + ellip_bonus
                 head_t = jnp.where(~nonfinite_t[..., None], q_pol / tau_n, 0.0)
 
         if sigmoid_head:
