@@ -599,14 +599,25 @@ def test_reg_mem_elliptical_bonus():
         atol=1e-6,
     )
 
-    # 5. Mixed c updates both C_halt and C_cont, keeping matrices finite & symmetric
+    # 5. Rare-continue regime (3 halt at c=1, 1 continues to c=2): must preserve visitation-frequency ratio
+    # so tr(C_halt) > tr(C_cont) and mean continue bonus > mean halt bonus (not equalized by per-action mean).
+    cov_rare = jnp.zeros((2, d_model, d_model), jnp.float32)
+    c_rare = jnp.array([1, 1, 1, 2], jnp.int32)
+    for _ in range(20):
+        cov_rare = update_elliptical_cov(cov_rare, phi_t, c_rare, min_iters=1, ema=0.9)
+    assert float(jnp.trace(cov_rare[0])) > 3.0 * float(jnp.trace(cov_rare[1]))
+    cov_rare_inv = elliptical_cov_inv(cov_rare, ridge=1e-2)
+    bon_rare = jnp.sqrt(jnp.maximum(jnp.einsum('tbi,kij,tbj->tbk', phi_t, cov_rare_inv, phi_t), 0.0))
+    assert float(jnp.mean(bon_rare[0, :, 1] - bon_rare[0, :, 0])) > 0.5
+
+    # 6. Mixed c updates both C_halt and C_cont, keeping matrices finite & symmetric
     c_mixed = jnp.array([1, 2, 3, 4], jnp.int32)
     halt_cov2 = update_elliptical_cov(halt_cov, phi_t, c_mixed, min_iters=1, ema=0.9)
     assert float(jnp.trace(halt_cov2[0])) > 0.0
     assert float(jnp.trace(halt_cov2[1])) > 0.0
     np.testing.assert_allclose(halt_cov2, jnp.swapaxes(halt_cov2, -1, -2), atol=1e-6)
 
-    # 6. Gradients are finite when elliptical bonus is enabled
+    # 7. Gradients are finite when elliptical bonus is enabled
     def loss_fn(p):
         (dist, val), _ = model.apply(
             p, obs, halt_key=hk, halt_cov_inv=cov_inv, mutable=['intermediates'])
