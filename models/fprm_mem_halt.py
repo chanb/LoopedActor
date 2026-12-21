@@ -102,8 +102,9 @@ from models.fprm import (
     compute_residuals,
     exclusive_self_attention,
     make_latent_init,
-    rms_norm,
     mlp_activation,
+    mlp_hidden_dim,
+    rms_norm,
     ssmax_scale,
 )
 from models import stable_softmax
@@ -145,10 +146,45 @@ def _qkv(params, x, cfg: FPRMConfig):
     return q, k, v
 
 
-def _mlp(params, x, cfg: FPRMConfig):
-    """The block GELU MLP (FPRMMLP) as a pure function."""
+def _mlp(params, x, cfg: FPRMConfig, mlp_mask=None):
+    """The block GELU MLP (FPRMMLP) as a pure function, with optional state-seeded hidden mask [B, 1, inter]."""
     y = mlp_activation(x @ params['up_proj']['kernel'].astype(x.dtype), cfg)
+    if mlp_mask is not None:
+        y = y * mlp_mask.astype(y.dtype)
     return y @ params['down_proj']['kernel'].astype(x.dtype)
+
+
+def make_state_dropout_masks(
+    raw_x_flat, cfg: FPRMConfig, drop_rate: float, cell_mask=None, obs_channels: int = 0,
+    width: int = 0, seed_offset: int = 0,
+):
+    """Deterministic per-state MLP hidden dropout masks [L, B, 1, width] (Context-Dependent Gating / XdG).
+
+    Hashes the (masked) observation into a collision-free uint32 seed per example, then samples a fixed binary mask
+    scaled by 1 / (1 - drop_rate). Identical across all compute passes of state s; distinct across states and layers.
+    Returns None when drop_rate <= 0.0.
+    """
+    if drop_rate <= 0.0:
+        return None
+    B, D = raw_x_flat.shape
+    x_hash = raw_x_flat
+    if cell_mask is not None and obs_channels > 0:
+        # Zero padded cells so masked-out canvas padding never alters the state hash.
+        x_hash = jnp.where(cell_mask[..., None], x_hash.reshape(B, -1, obs_channels), 0.0).reshape(B, D)
+    q = jnp.round(x_hash.astype(jnp.float32) * 1000.0).astype(jnp.uint32)
+    idx = jnp.arange(D, dtype=jnp.uint32)
+    inter = width if width > 0 else mlp_hidden_dim(cfg)
+    keep = 1.0 - float(drop_rate)
+    cdt = jnp.dtype(cfg.compute_dtype)
+
+    masks = []
+    for l_idx in range(cfg.num_layers):
+        salt = (0x9E3779B9 + (l_idx + seed_offset) * 0x85EBCA6B) & 0xFFFFFFFF
+        w = (idx * jnp.uint32(2654435761)) ^ jnp.uint32(salt)
+        seeds = jnp.sum(q * w[None, :], axis=-1, dtype=jnp.uint32)  # [B]
+        m = jax.vmap(lambda s: jax.random.bernoulli(jax.random.PRNGKey(s), keep, (inter,)))(seeds)
+        masks.append((m.astype(cdt) / jnp.asarray(keep, cdt))[:, None, :])  # [B, 1, inter]
+    return jnp.stack(masks, axis=0)  # [L, B, 1, inter]
 
 
 def rope_2d(x, grid_shape, num_cells, base=100.0):
@@ -166,7 +202,7 @@ def rope_2d(x, grid_shape, num_cells, base=100.0):
     return jnp.concatenate([x1 * cos - x2 * sin, x1 * sin + x2 * cos], axis=-1).astype(x.dtype)
 
 
-def mem_core(params, z, x, mem_k, mem_v, mem_valid, grid_shape, num_cells, cfg: FPRMConfig, rope=False, cell_mask=None):
+def mem_core(params, z, x, mem_k, mem_v, mem_valid, grid_shape, num_cells, cfg: FPRMConfig, rope=False, cell_mask=None, mlp_masks=None):
     """One FPRM core call over the current tokens [cells, SEP, thought] that also attend to the thought memory.
 
     z: [B, N, H] latents (cells, SEP: carried latent; thought: latent_init); x: [B, N, H] inputs (cell embeddings, SEP,
@@ -207,7 +243,7 @@ def mem_core(params, z, x, mem_k, mem_v, mem_valid, grid_shape, num_cells, cfg: 
         if token_valid is not None:
             out = jnp.where(token_valid[..., None], out, 0.0)
         h = a1 * h + b1 * out
-        h = a1 * h + b1 * _mlp(p['mlp'], rms_norm(h, cfg.rms_norm_eps), cfg)
+        h = a1 * h + b1 * _mlp(p['mlp'], rms_norm(h, cfg.rms_norm_eps), cfg, mlp_mask=None if mlp_masks is None else mlp_masks[i])
         thought_kv.append((k[:, -1], v[:, -1]))
     return h.astype(x.dtype), thought_kv
 
@@ -302,11 +338,13 @@ class FPRMMemHaltActorValue(nn.Module):
     remat: bool = True             # rematerialize each pass in the backward pass
     thought_norm: bool = False     # rms_norm each thought output before adding the modal embedding
     null_mem_token: bool = False   # static <NULL> KV slot at memory index 0 (learned k_null, fixed v_null = 0), valid from pass 0
+    state_dropout_rate: float = 0.0  # >0: deterministic state-hashed MLP hidden dropout mask (fixed across passes for each state)
     tokenizer: str = 'cell'        # see FPRMThinkerActorValue
     tokenizer_conv_features: int = 64
 
     def setup(self):
         assert self.action_head in ('readout', 'action_tokens'), self.action_head
+        assert 0.0 <= self.state_dropout_rate < 1.0, f"state_dropout_rate must be in [0, 1), got {self.state_dropout_rate}"
 
         assert self.max_think_iters >= 1 and self.value_iters >= 1, (self.max_think_iters, self.value_iters)
         assert self.halt_criterion in ('kl', 'l2', 'sigmoid', 'kl_sigmoid', 'l2_sigmoid'), self.halt_criterion
@@ -449,6 +487,7 @@ class FPRMMemHaltActorValue(nn.Module):
         z_init = jnp.broadcast_to(z0[None, None], (B, P + 1 + act_in.shape[1], H))
         token_init = jnp.zeros((B, H), cells.dtype)
         logits_init = jnp.zeros((B, self.output_dim_1), cells.dtype)
+        mlp_masks = make_state_dropout_masks(raw_x_flat, cfg, self.state_dropout_rate, cell_mask=cell_mask, obs_channels=self.obs_channels)
 
         def gate_trunk_grad(v):
             """Pass v unchanged forward; gate/scale the gradient entering the trunk by halt_head_grad(_scale)."""
@@ -474,7 +513,7 @@ class FPRMMemHaltActorValue(nn.Module):
             x_in = jnp.concatenate([cells, sep_in, act_in, thought[:, None]], axis=1)
             valid_slots = (jnp.arange(S) <= i) if self.null_mem_token else (jnp.arange(S) < i)
             h, thought_kv = mem_core(core_p, z_in, x_in, mem_k, mem_v, valid_slots, grid_shape, P, cfg,
-                                     rope=self.cell_rope, cell_mask=cell_mask)
+                                     rope=self.cell_rope, cell_mask=cell_mask, mlp_masks=mlp_masks)
             write = jnp.arange(S) == (i + 1 if self.null_mem_token else i)
             mem_k = jnp.where(write[None, None, :, None, None], jnp.stack([k for k, _ in thought_kv])[:, :, None], mem_k)
             mem_v = jnp.where(write[None, None, :, None, None], jnp.stack([v for _, v in thought_kv])[:, :, None], mem_v)

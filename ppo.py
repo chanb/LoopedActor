@@ -132,6 +132,7 @@ class Args:
     moe_slots_per_expert: int = 1         # reg_mem (Soft MoE): slots per expert (total slots = E * slots_per_expert)
     reg_strat_type_dim: int = 0           # reg_mem: STRAT Type-subspace width d_T (0 = standard unstratified; 0 < d_T < d_model)
     reg_strat_v2t: bool = True            # reg_mem (STRAT): allow bounded tanh(V -> T) summary into the Type MLP
+    state_dropout_rate: float = 0.0       # fprm_mem / reg_mem: >0 applies deterministic state-hashed MLP hidden dropout mask (fixed across passes)
     num_blocks: int = 8                   # blocks of the multi_block baseline
     # observation tokenization (all architectures): 'cell' = one token per grid cell from its channels +
     # geometry; 'flat' = one token per observation dimension; 'conv' = 3x3 conv, one token per output channel
@@ -439,16 +440,18 @@ def elliptical_cov_inv(halt_cov, ridge: float):
 
 
 def update_elliptical_cov(halt_cov, phi_t, c, min_iters: int, ema: float):
-    """EMA update of per-action feature covariances C_halt, C_cont [2, H, H] from unit-norm phi_t [T, B, H]."""
-    T = phi_t.shape[0]
+    """EMA update of per-action feature covariances C_halt, C_cont [2, H, H] from unit-norm phi_t [T, B, H].
+    Normalized by batch size B (NOT per-action counts) so tr(C_halt) -> 1 and tr(C_cont) -> E[c - min_iters],
+    preserving the true visitation-frequency ratio between halting and continuing.
+    """
+    T, B = phi_t.shape[0], max(phi_t.shape[1], 1)
     n = jnp.arange(1, T + 1)[:, None]
     c_i = c.astype(jnp.int32)[None, :]
     halt_m = (n == c_i).astype(jnp.float32)
     cont_m = ((n >= min_iters) & (n < c_i)).astype(jnp.float32)
     masks = jnp.stack([halt_m, cont_m], axis=0)  # [2, T, B]
-    counts = jnp.sum(masks, axis=(1, 2))         # [2]
-    cov_batch = jnp.einsum('ktb,tbi,tbj->kij', masks, phi_t, phi_t) / jnp.maximum(counts[:, None, None], 1.0)
-    return jnp.where(counts[:, None, None] > 0.0, ema * halt_cov + (1.0 - ema) * cov_batch, ema * halt_cov)
+    cov_batch = jnp.einsum('ktb,tbi,tbj->kij', masks, phi_t, phi_t) / float(B)
+    return ema * halt_cov + (1.0 - ema) * cov_batch
 
 
 def es_threshold_update(log_theta, eps, fitness, lr, log_min, log_max):
@@ -822,6 +825,7 @@ def main(args: Args):
             tokenizer_conv_features=args.tokenizer_conv_features,
             thought_norm=args.cot_thought_norm,
             null_mem_token=args.null_mem_token,
+            state_dropout_rate=args.state_dropout_rate,
         )
     elif args.architecture == 'reg_mem':
         assert args.halt_clip in ('joint', 'path', 'each'), f"halt_clip must be joint, path or each, got {args.halt_clip}"
@@ -870,6 +874,7 @@ def main(args: Args):
             moe_slots_per_expert=args.moe_slots_per_expert,
             strat_type_dim=args.reg_strat_type_dim,
             strat_v2t=args.reg_strat_v2t,
+            state_dropout_rate=args.state_dropout_rate,
         )
     elif args.architecture in ('single_block', 'multi_block'):
         actor_critic_network = TransformerActorValue(

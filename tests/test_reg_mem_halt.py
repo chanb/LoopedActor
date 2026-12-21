@@ -599,14 +599,25 @@ def test_reg_mem_elliptical_bonus():
         atol=1e-6,
     )
 
-    # 5. Mixed c updates both C_halt and C_cont, keeping matrices finite & symmetric
+    # 5. Rare-continue regime (3 halt at c=1, 1 continues to c=2): must preserve visitation-frequency ratio
+    # so tr(C_halt) > tr(C_cont) and mean continue bonus > mean halt bonus (not equalized by per-action mean).
+    cov_rare = jnp.zeros((2, d_model, d_model), jnp.float32)
+    c_rare = jnp.array([1, 1, 1, 2], jnp.int32)
+    for _ in range(20):
+        cov_rare = update_elliptical_cov(cov_rare, phi_t, c_rare, min_iters=1, ema=0.9)
+    assert float(jnp.trace(cov_rare[0])) > 3.0 * float(jnp.trace(cov_rare[1]))
+    cov_rare_inv = elliptical_cov_inv(cov_rare, ridge=1e-2)
+    bon_rare = jnp.sqrt(jnp.maximum(jnp.einsum('tbi,kij,tbj->tbk', phi_t, cov_rare_inv, phi_t), 0.0))
+    assert float(jnp.mean(bon_rare[0, :, 1] - bon_rare[0, :, 0])) > 0.5
+
+    # 6. Mixed c updates both C_halt and C_cont, keeping matrices finite & symmetric
     c_mixed = jnp.array([1, 2, 3, 4], jnp.int32)
     halt_cov2 = update_elliptical_cov(halt_cov, phi_t, c_mixed, min_iters=1, ema=0.9)
     assert float(jnp.trace(halt_cov2[0])) > 0.0
     assert float(jnp.trace(halt_cov2[1])) > 0.0
     np.testing.assert_allclose(halt_cov2, jnp.swapaxes(halt_cov2, -1, -2), atol=1e-6)
 
-    # 6. Gradients are finite when elliptical bonus is enabled
+    # 7. Gradients are finite when elliptical bonus is enabled
     def loss_fn(p):
         (dist, val), _ = model.apply(
             p, obs, halt_key=hk, halt_cov_inv=cov_inv, mutable=['intermediates'])
@@ -615,6 +626,75 @@ def test_reg_mem_elliptical_bonus():
     loss, grads = jax.value_and_grad(loss_fn)(params)
     assert jnp.isfinite(loss)
     assert all(bool(jnp.all(jnp.isfinite(g))) for g in jax.tree_util.tree_leaves(grads))
+
+
+def test_state_dropout_masks_and_models():
+    """Verify deterministic state-hashed MLP dropout masks (XdG) for both reg_mem and fprm_mem:
+    determinism, state-dependence, layer-independence, cell_mask invariance, and finite gradients."""
+    from models.fprm_mem_halt import FPRMMemHaltActorValue, make_state_dropout_masks
+
+    key = jax.random.PRNGKey(314)
+    obs = _make_maze_obs(key, B=3, m=5, n=5, active_k=3)
+    # Ensure distinct states across the batch
+    obs = obs.reshape(3, 5, 5, 4)
+    obs = obs.at[1, 0, 0, 1].set(0.0).at[1, 1, 0, 1].set(1.0)
+    obs = obs.at[2, 0, 0, 1].set(0.0).at[2, 0, 1, 1].set(1.0)
+    obs_flat = obs.reshape(3, 5 * 5 * 4)
+    cell_mask = obs[..., 3].reshape(3, 25) > 0.5
+
+    cfg = FPRMConfig(
+        d_model=32, num_heads=4, num_layers=2, expansion=4.0, mlp_round_to=32,
+        residual_scaling=False, xsa=True, ssmax=True, compute_dtype='float32',
+    )
+
+    # 1. Mask properties: deterministic, state-distinct, layer-distinct, cell_mask-invariant
+    m1 = make_state_dropout_masks(obs_flat, cfg, 0.25, cell_mask=cell_mask, obs_channels=4)
+    m2 = make_state_dropout_masks(obs_flat, cfg, 0.25, cell_mask=cell_mask, obs_channels=4)
+    assert m1.shape == (2, 3, 1, 128)
+    np.testing.assert_array_equal(m1, m2)
+    assert not bool(jnp.all(m1[0, 0] == m1[0, 1]))
+    assert not bool(jnp.all(m1[0, 0] == m1[1, 0]))
+    # Scaling check: values are strictly 0.0 or 1 / (1 - 0.25)
+    uniq = np.unique(np.asarray(m1))
+    np.testing.assert_allclose(uniq, np.array([0.0, 1.0 / 0.75], dtype=np.float32), atol=1e-5)
+
+    # Mutate masked padding cells (r >= 3 or c >= 3): mask & model outputs must stay identical
+    pad = (jnp.arange(5)[:, None] >= 3) | (jnp.arange(5)[None, :] >= 3)
+    obs_mut = obs.at[:, :, :, 0].set(jnp.where(pad[None], 1.0 - obs[:, :, :, 0], obs[:, :, :, 0]))
+    obs_mut = obs_mut.at[:, :, :, 1].set(jnp.where(pad[None], 1.0, obs_mut[:, :, :, 1])).reshape(3, 100)
+    m_mut = make_state_dropout_masks(obs_mut, cfg, 0.25, cell_mask=cell_mask, obs_channels=4)
+    np.testing.assert_array_equal(m1, m_mut)
+
+    # 2. Both RegMemHaltActorValue and FPRMMemHaltActorValue: finite fwd+bwd & cell_mask invariance
+    cfg1 = FPRMConfig(
+        d_model=32, num_heads=4, num_layers=1, expansion=4.0, mlp_round_to=32,
+        residual_scaling=False, xsa=True, ssmax=True, compute_dtype='float32',
+    )
+    reg_m = _make_model(m=5, n=5, config=cfg1, max_think_iters=3, halting=False, state_dropout_rate=0.25)
+    strat_m = _make_model(
+        m=5, n=5, config=cfg1, max_think_iters=3, halting=False,
+        strat_type_dim=16, state_dropout_rate=0.25,
+    )
+    fprm_m = FPRMMemHaltActorValue(
+        m=5, n=5, config=cfg1, max_think_iters=3, min_think_iters=1, halting=False,
+        value_iters=2, output_dim_1=4, obs_channels=4, action_head='readout',
+        cell_rope=True, has_cell_mask=True, null_mem_token=True, stable_softmax=True,
+        state_dropout_rate=0.25,
+    )
+    for model in (reg_m, strat_m, fprm_m):
+        params = model.init(key, obs_flat)
+
+        def loss_fn(p):
+            dist, val = model.apply(p, obs_flat)
+            return -jnp.mean(dist.log_prob(jnp.zeros((3,), jnp.int32))) + jnp.mean(val ** 2)
+
+        loss, grads = jax.value_and_grad(loss_fn)(params)
+        assert jnp.isfinite(loss)
+        assert all(bool(jnp.all(jnp.isfinite(g))) for g in jax.tree_util.tree_leaves(grads))
+        d1, _ = model.apply(params, obs_flat)
+        d2, _ = model.apply(params, obs_mut)
+        np.testing.assert_allclose(d1.logits, d2.logits, atol=1e-5)
+
 
 
 
