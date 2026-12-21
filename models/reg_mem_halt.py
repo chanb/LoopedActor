@@ -60,7 +60,6 @@ from models.fprm_mem_halt import (
     c_log_probs,
     decision_log_probs,
     decision_mask,
-    make_state_dropout_masks,
     mix_log_weights,
     rope_2d,
     sample_c,
@@ -478,7 +477,6 @@ def reg_mem_step(
     return_attn: bool = False, strat_type_dim: int = 0, strat_v2t: bool = True,
     state_gate: bool = False, return_gate: bool = False,
     moe_num_experts: int = 0, return_moe: bool = False,
-    mlp_masks=None,
 ):
     """One recurrent step over N registers attending to themselves and cross-attending to [cells, mem].
 
@@ -569,7 +567,7 @@ def reg_mem_step(
                     moe_comb_list.append(m_comb)
                     moe_frac_list.append(m_frac)
             else:
-                mlp_out = _mlp(p['mlp'], u_mlp, cfg, mlp_mask=None if mlp_masks is None else mlp_masks[i])
+                mlp_out = _mlp(p['mlp'], u_mlp, cfg)
             if state_gate:
                 g_mlp = _scalar_gate(u_mlp, p['mlp_gate_w'], p['mlp_gate_b'])
                 h = (1.0 - g_mlp) * h + g_mlp * mlp_out
@@ -672,17 +670,11 @@ def reg_mem_step(
                     t_in = jnp.concatenate([nt, v_sum], axis=-1)
                 else:
                     t_in = nt
-                t_hidden = jax.nn.gelu(t_in @ mp['t_up_proj']['kernel'].astype(cdt))
-                if mlp_masks is not None:
-                    t_hidden = t_hidden * mlp_masks[0][i].astype(cdt)
-                mlp_t = t_hidden @ mp['t_down_proj']['kernel'].astype(cdt)
+                mlp_t = jax.nn.gelu(t_in @ mp['t_up_proj']['kernel'].astype(cdt)) @ mp['t_down_proj']['kernel'].astype(cdt)
                 gate_logits = nt @ mp['v_gate_proj']['kernel'].astype(cdt) + mp['v_gate_proj']['bias'].astype(cdt)
                 gate = jax.nn.sigmoid(gate_logits.astype(jnp.float32)).astype(cdt)
                 val_h = nv @ mp['v_val_proj']['kernel'].astype(cdt)
-                v_hidden = gate * val_h
-                if mlp_masks is not None:
-                    v_hidden = v_hidden * mlp_masks[1][i].astype(cdt)
-                mlp_v = v_hidden @ mp['v_down_proj']['kernel'].astype(cdt)
+                mlp_v = (gate * val_h) @ mp['v_down_proj']['kernel'].astype(cdt)
             if state_gate:
                 g_mlp = _scalar_gate(jnp.concatenate([nt, nv], axis=-1), p['mlp_gate_w'], p['mlp_gate_b'])
                 h_t = (1.0 - g_mlp) * h_t + g_mlp * mlp_t
@@ -778,15 +770,11 @@ class RegMemHaltActorValue(nn.Module):
     moe_slots_per_expert: int = 1  # Soft MoE: number of input/output slots per expert (total slots = E * P_s)
     strat_type_dim: int = 0        # STRAT Type-subspace width d_T (0 = standard unstratified; 0 < d_T < d_model)
     strat_v2t: bool = True         # STRAT: allow bounded tanh(V -> T) summary into the Type MLP
-    state_dropout_rate: float = 0.0  # >0: deterministic state-hashed MLP hidden dropout mask (fixed across passes for each state)
     tokenizer: str = 'cell'
     tokenizer_conv_features: int = 64
 
     def setup(self):
         assert self.action_head == 'readout', f"reg_mem supports action_head='readout', got {self.action_head!r}"
-        assert 0.0 <= self.state_dropout_rate < 1.0, f"state_dropout_rate must be in [0, 1), got {self.state_dropout_rate}"
-        assert self.state_dropout_rate == 0.0 or self.moe_num_experts == 0, \
-            "state_dropout_rate > 0 currently supports dense MLP only (moe_num_experts=0)"
         assert self.num_registers >= 1, self.num_registers
         assert self.max_think_iters >= 1 and self.value_iters >= 1, (self.max_think_iters, self.value_iters)
         assert self.halt_criterion in ('kl', 'l2', 'sigmoid', 'kl_sigmoid', 'l2_sigmoid'), self.halt_criterion
@@ -933,17 +921,6 @@ class RegMemHaltActorValue(nn.Module):
         reg0 = jnp.broadcast_to(self.reg_init[None].astype(cells.dtype), (B, N, H))
         logits_init = jnp.zeros((B, self.output_dim_1), cells.dtype)
         reg_mask = jnp.ones((B, N), bool)
-        if self.state_dropout_rate > 0.0 and self.strat_type_dim > 0:
-            d_T = self.strat_type_dim
-            d_V = H - d_T
-            inter_t = round_up_to_multiple(round(cfg.expansion * d_T), cfg.mlp_round_to)
-            inter_v = round_up_to_multiple(round(cfg.expansion * d_V), cfg.mlp_round_to)
-            mlp_masks = (
-                make_state_dropout_masks(raw_x_flat, cfg, self.state_dropout_rate, cell_mask=cell_mask, obs_channels=self.obs_channels, width=inter_t, seed_offset=0),
-                make_state_dropout_masks(raw_x_flat, cfg, self.state_dropout_rate, cell_mask=cell_mask, obs_channels=self.obs_channels, width=inter_v, seed_offset=1000),
-            )
-        else:
-            mlp_masks = make_state_dropout_masks(raw_x_flat, cfg, self.state_dropout_rate, cell_mask=cell_mask, obs_channels=self.obs_channels)
 
         def gate_trunk_grad(v):
             if not self.halt_head_grad or self.halt_head_grad_scale == 0.0:
@@ -966,7 +943,6 @@ class RegMemHaltActorValue(nn.Module):
                 strat_type_dim=self.strat_type_dim, strat_v2t=self.strat_v2t,
                 state_gate=self.reg_state_gate, return_gate=True,
                 moe_num_experts=self.moe_num_experts, return_moe=True,
-                mlp_masks=mlp_masks,
             )
             # Write y^(c)_{1:N} K/V into slots [offset + i*N : offset + (i+1)*N]
             write_start = offset + i * N
