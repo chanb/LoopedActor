@@ -537,7 +537,7 @@ def test_reg_mem_elliptical_bonus():
     unit-norm phi_t, EMA covariance update, rollout-only bonus shifting toward continue
     on collapsed c=1 states, and zero leakage into deterministic eval or Bellman halt_q_t.
     """
-    from ppo import elliptical_cov_inv, update_elliptical_cov
+    from ppo import elliptical_cov_inv, init_elliptical_cov, update_elliptical_cov
 
     key = jax.random.PRNGKey(999)
     B, T, d_model = 4, 4, 64
@@ -553,6 +553,13 @@ def test_reg_mem_elliptical_bonus():
         halt_elliptical_beta=0.1,
     )
     params = model.init(key, obs)
+
+    # 0. Asymmetric diagonal prior init_halt > 0 gives strictly larger initial continue bonus at t=0
+    cov_asym = init_elliptical_cov(d_model, init_halt=0.09, init_cont=0.0)
+    cov_asym_inv = elliptical_cov_inv(cov_asym, ridge=1e-2)
+    # For unit-norm phi: halt bonus = 1/sqrt(0.09+0.01) = sqrt(10) ~= 3.162, cont bonus = 1/sqrt(0.01) = 10.0
+    np.testing.assert_allclose(jnp.diag(cov_asym_inv[0]), jnp.full((d_model,), 10.0), atol=1e-4)
+    np.testing.assert_allclose(jnp.diag(cov_asym_inv[1]), jnp.full((d_model,), 100.0), atol=1e-4)
 
     # 1. Sown halt_phi_t has shape [T, B, H] and unit L2 norm
     _, inter0 = model.apply(params, obs, halt_steps=jnp.ones((B,), jnp.int32), mutable=['intermediates'])

@@ -38,6 +38,7 @@ from envs.utils import make_env
 from models.fprm import FPRMConfig
 from models.fprm_mem_halt import FPRMMemHaltActorValue
 from models.reg_mem_halt import RegMemHaltActorValue
+from models.reg_mem_readout_halt import RegMemReadoutHaltActorValue
 from models.transformer_baseline import TransformerActorValue
 
 
@@ -121,6 +122,7 @@ class Args:
     #                  think budget is act_iters, the critic a separate FPRM run for value_iters core calls
     # 'reg_mem'      — register-memory looped actor (models/reg_mem_halt.py): static cell KV cache + N learned
     #                  registers + append-only compute KV cache, same independent FPRM critic & halting
+    # 'reg_mem_readout' — reg_mem with decoupled side-channel memory-pool readout (models/reg_mem_readout_halt.py)
     # 'single_block' — FPRM core applied once (no looping)
     # 'multi_block'  — num_blocks FPRM cores without weight tying (~num_blocks x params)
     architecture: str = 'fprm_mem'
@@ -198,6 +200,8 @@ class Args:
     halt_elliptical_beta: float = 0.0     # reg_mem + halt_objective='sql': >0 enables EMA LinUCB elliptical bonus beta * sqrt(phi^T (C_k + ridge I)^-1 phi) on rollout halting policy
     halt_elliptical_ema: float = 0.99     # EMA decay rho for per-action feature covariances C_halt, C_cont
     halt_elliptical_ridge: float = 1e-2   # ridge lambda in (C_k + lambda I)^-1
+    halt_elliptical_init_halt: float = 0.0  # initial diagonal prior alpha_halt on C_{0,halt} = alpha_halt * I (>0 lowers initial halt bonus; fades as ema^t)
+    halt_elliptical_init_cont: float = 0.0  # initial diagonal prior alpha_cont on C_{0,cont} = alpha_cont * I (>0 lowers initial continue bonus; fades as ema^t)
     halt_clip: str = 'joint'              # halt_objective='pg': PPO clip of one ratio over log p(path) + log pi_c(a|s) ('joint'),
                                           # or of pi_c(a|s) apart from p(path) as a whole ('path') or from each decision ('each')
     halt_prior_coef: float = 0.0          # 'sigmoid' halting: weight of KL(p_n || q) at every decision pass, decayed linearly
@@ -429,6 +433,13 @@ def sac_halt_losses(
     if q_t2 is not None:
         metrics['halt_q_diff'] = jax.lax.stop_gradient(jnp.mean(jnp.abs(q_t - q_t2)))
     return pi_loss, q_loss, metrics
+
+
+def init_elliptical_cov(H: int, init_halt: float = 0.0, init_cont: float = 0.0):
+    """Initialize [2, H, H] float32 feature covariances (C_halt, C_cont) with optional diagonal priors alpha_k * I."""
+    assert init_halt >= 0.0 and init_cont >= 0.0, f"init priors must be >= 0, got ({init_halt}, {init_cont})"
+    eye = jnp.eye(H, dtype=jnp.float32)
+    return jnp.stack([init_halt * eye, init_cont * eye], axis=0)
 
 
 def elliptical_cov_inv(halt_cov, ridge: float):
@@ -700,7 +711,7 @@ def main(args: Args):
 
     cap, mode = args.act_iters.split(':')
     assert mode in ('u', 'v') and int(cap) >= 1, f"act_iters must be '<C>:u' or '<C>:v', got {args.act_iters!r}"
-    args.think_cap, args.variable_budget = int(cap), args.architecture in ('fprm_mem', 'reg_mem') and mode == 'v'
+    args.think_cap, args.variable_budget = int(cap), args.architecture in ('fprm_mem', 'reg_mem', 'reg_mem_readout') and mode == 'v'
 
     args.exp_name = f"{args.wandb_name_tag + '__' if args.wandb_name_tag != '' else ''}{args.env_id}__{args.architecture}__{args.seed}__{os.path.basename(__file__)[: -len('.py')]}__{int(time.time())}"
 
@@ -825,9 +836,10 @@ def main(args: Args):
             thought_norm=args.cot_thought_norm,
             null_mem_token=args.null_mem_token,
         )
-    elif args.architecture == 'reg_mem':
+    elif args.architecture in ('reg_mem', 'reg_mem_readout'):
         assert args.halt_clip in ('joint', 'path', 'each'), f"halt_clip must be joint, path or each, got {args.halt_clip}"
-        actor_critic_network = RegMemHaltActorValue(
+        reg_cls = RegMemReadoutHaltActorValue if args.architecture == 'reg_mem_readout' else RegMemHaltActorValue
+        actor_critic_network = reg_cls(
             halting=args.variable_budget,
             m=env.m,
             n=env.n,
@@ -897,13 +909,14 @@ def main(args: Args):
         init_normalizer = ckpt_normalizer
 
     use_elliptical = (
-        args.architecture == 'reg_mem'
+        args.architecture in ('reg_mem', 'reg_mem_readout')
         and stochastic_halt
         and args.halt_objective == 'sql'
         and args.halt_elliptical_beta > 0.0
     )
+    halt_phi_dim = 2 * args.fprm_d_model if args.architecture == 'reg_mem_readout' else args.fprm_d_model
     init_halt_cov = (
-        jnp.zeros((2, args.fprm_d_model, args.fprm_d_model), dtype=jnp.float32)
+        init_elliptical_cov(halt_phi_dim, args.halt_elliptical_init_halt, args.halt_elliptical_init_cont)
         if use_elliptical else jnp.zeros((0,), dtype=jnp.float32)
     )
 
@@ -1138,10 +1151,26 @@ def main(args: Args):
                 match_final_t = jnp.mean((argmax_t[:-1] == argmax_t[-1:]).astype(jnp.float32), axis=-1)  # [T - 1]
                 halt_metrics.update({f'policy_argmax_flip/pass_{i + 2:02d}': flip_t[i] for i in range(T_passes - 1)})
                 halt_metrics.update({f'policy_argmax_match_final/pass_{i + 1:02d}': match_final_t[i] for i in range(T_passes - 1)})
+        if 'register_norm_t' in inter['intermediates']:  # reg_mem / reg_mem_readout
+            rn = jax.lax.stop_gradient(inter['intermediates']['register_norm_t'][0])  # [T, B]
+            halt_metrics.update({f'register_norm/pass_{i + 1:02d}': jnp.mean(rn[i]) for i in range(rn.shape[0])})
+        if 'readout_attn_ent_t' in inter['intermediates']:  # reg_mem_readout
+            ro_ent = jax.lax.stop_gradient(inter['intermediates']['readout_attn_ent_t'][0])
+            ro_curr = jax.lax.stop_gradient(inter['intermediates']['readout_curr_mass_t'][0])
+            halt_metrics.update({f'readout_attn_ent/pass_{i + 1:02d}': ro_ent[i] for i in range(ro_ent.shape[0])})
+            halt_metrics.update({f'readout_curr_mass/pass_{i + 1:02d}': ro_curr[i] for i in range(ro_curr.shape[0])})
+            if 'readout_null_mass_t' in inter['intermediates']:
+                ro_null = jax.lax.stop_gradient(inter['intermediates']['readout_null_mass_t'][0])
+                halt_metrics.update({f'readout_null_mass/pass_{i + 1:02d}': ro_null[i] for i in range(ro_null.shape[0])})
         if 'state_gate_t' in inter['intermediates']:  # reg_mem with --reg_state_gate
             gt = jax.lax.stop_gradient(inter['intermediates']['state_gate_t'][0])  # [T, B]
             halt_metrics.update({f'state_gate_mean/pass_{i + 1:02d}': jnp.mean(gt[i]) for i in range(gt.shape[0])})
             halt_metrics.update({f'state_gate_std/pass_{i + 1:02d}': jnp.std(gt[i]) for i in range(gt.shape[0])})
+        if 'state_gate_sub_t' in inter['intermediates']:  # [T, B, 3] for (sa, ca, mlp)
+            gs = jax.lax.stop_gradient(inter['intermediates']['state_gate_sub_t'][0])
+            for k_idx, k_name in enumerate(('sa', 'ca', 'mlp')):
+                halt_metrics.update({f'state_gate_{k_name}_mean/pass_{i + 1:02d}': jnp.mean(gs[i, :, k_idx]) for i in range(gs.shape[0])})
+                halt_metrics.update({f'state_gate_{k_name}_std/pass_{i + 1:02d}': jnp.std(gs[i, :, k_idx]) for i in range(gs.shape[0])})
         if 'moe_dispatch_ent_t' in inter['intermediates']:  # reg_mem with --moe_num_experts > 0 (Puigcerver Soft MoE)
             disp_m = jax.lax.stop_gradient(inter['intermediates']['moe_dispatch_ent_t'][0])  # [T]
             comb_m = jax.lax.stop_gradient(inter['intermediates']['moe_combine_ent_t'][0])   # [T]

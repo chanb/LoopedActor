@@ -698,7 +698,11 @@ def reg_mem_step(
         h = jnp.concatenate([h_t, h_v], axis=-1)
 
     kv_out = (jnp.stack(yk_list, axis=0), jnp.stack(yv_list, axis=0))
-    gate_mean = jnp.mean(jnp.stack(gate_list, axis=0), axis=0) if (return_gate and gate_list) else jnp.zeros((B,), jnp.float32)
+    if return_gate and gate_list:
+        # [L * 3, B] -> [L, 3, B] -> mean over layers -> [B, 3] for (sa, ca, mlp)
+        gate_sub = jnp.mean(jnp.stack(gate_list, axis=0).reshape(cfg.num_layers, 3, B), axis=0).T
+    else:
+        gate_sub = jnp.zeros((B, 3), jnp.float32)
     if return_attn:
         return h.astype(x_reg.dtype), kv_out, (jnp.stack(sa_list, axis=0), jnp.stack(ca_list, axis=0))
     if return_moe:
@@ -711,10 +715,10 @@ def reg_mem_step(
         else:
             moe_stats = (jnp.zeros((), jnp.float32), jnp.zeros((), jnp.float32), jnp.zeros((max(moe_num_experts, 1),), jnp.float32))
         if return_gate:
-            return h.astype(x_reg.dtype), kv_out, gate_mean, moe_stats
+            return h.astype(x_reg.dtype), kv_out, gate_sub, moe_stats
         return h.astype(x_reg.dtype), kv_out, moe_stats
     if return_gate:
-        return h.astype(x_reg.dtype), kv_out, gate_mean
+        return h.astype(x_reg.dtype), kv_out, gate_sub
     return h.astype(x_reg.dtype), kv_out
 
 
@@ -938,7 +942,7 @@ class RegMemHaltActorValue(nn.Module):
         def body(carry, i):
             x_reg, logits_prev, nonfinite, (mem_k, mem_v) = carry
             mem_valid = jnp.arange(S) < (offset + i * N)
-            x_next, (yk, yv), gate_mean, moe_stats = reg_mem_step(
+            x_next, (yk, yv), gate_sub, moe_stats = reg_mem_step(
                 core_p, x_reg, reg0, cell_k, cell_v, cell_mask, mem_k, mem_v, mem_valid, cfg,
                 strat_type_dim=self.strat_type_dim, strat_v2t=self.strat_v2t,
                 state_gate=self.reg_state_gate, return_gate=True,
@@ -967,16 +971,19 @@ class RegMemHaltActorValue(nn.Module):
                 if (sigmoid_head and not latent_thresh_head and not self.halt_q_policy)
                 else jnp.zeros((B, 1), jnp.float32)
             )
+            reg_norm_val = jnp.mean(jnp.linalg.norm(jax.lax.stop_gradient(x_next).astype(jnp.float32), axis=-1), axis=-1)
             nonfinite = nonfinite | ~finite
             carry = (x_next, logits, nonfinite, (mem_k, mem_v))
-            return carry, (logits, logits_k, l2, nonfinite, latent_res, h_new, gate_mean, moe_stats)
+            return carry, (logits, logits_k, l2, nonfinite, latent_res, h_new, gate_sub, reg_norm_val, moe_stats)
 
         if self.remat:
             body = jax.checkpoint(body, prevent_cse=False)
         init = (reg0, logits_init, jnp.zeros((B,), bool), memory)
-        _, (logits_t, head_t, l2_t, nonfinite_t, latent_res_t, readout_latent_t, gate_mean_t, moe_stats_t) = jax.lax.scan(body, init, jnp.arange(T))
+        _, (logits_t, head_t, l2_t, nonfinite_t, latent_res_t, readout_latent_t, gate_sub_t, reg_norm_t, moe_stats_t) = jax.lax.scan(body, init, jnp.arange(T))
+        self.sow('intermediates', 'register_norm_t', reg_norm_t)
         if self.reg_state_gate:
-            self.sow('intermediates', 'state_gate_t', gate_mean_t)
+            self.sow('intermediates', 'state_gate_t', jnp.mean(gate_sub_t, axis=-1))
+            self.sow('intermediates', 'state_gate_sub_t', gate_sub_t)
         if self.moe_num_experts > 0:
             moe_disp_t, moe_comb_t, moe_frac_t = moe_stats_t
             self.sow('intermediates', 'moe_dispatch_ent_t', moe_disp_t)
