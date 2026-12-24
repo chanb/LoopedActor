@@ -153,6 +153,7 @@ class RegMemReadoutHaltActorValue(nn.Module):
     reg_norm: bool = False
     reg_cell_conv: bool = False
     reg_state_gate: bool = False
+    per_pass_actor_head: bool = False
     moe_num_experts: int = 0
     moe_slots_per_expert: int = 1
     strat_type_dim: int = 0
@@ -250,7 +251,14 @@ class RegMemReadoutHaltActorValue(nn.Module):
             moe_num_experts=self.moe_num_experts,
             moe_slots_per_expert=self.moe_slots_per_expert,
         )
-        self.actor_head = nn.Dense(self.output_dim_1, bias_init=nn.initializers.zeros)
+        if self.per_pass_actor_head:
+            self.actor_head = nn.vmap(
+                nn.Dense,
+                variable_axes={'params': 0},
+                split_rngs={'params': True},
+            )(self.output_dim_1, bias_init=nn.initializers.zeros)
+        else:
+            self.actor_head = nn.Dense(self.output_dim_1, bias_init=nn.initializers.zeros)
 
         # Independent fixed-budget plain-FPRM critic (identical to RegMemHaltActorValue).
         self.critic = FPRMThinkerActorValue(
@@ -308,7 +316,10 @@ class RegMemReadoutHaltActorValue(nn.Module):
             else:
                 self.readout_o_t_proj(jnp.zeros((1, d_T), cdt))
                 self.readout_o_v_proj(jnp.zeros((1, H - d_T), cdt))
-            self.actor_head(jnp.zeros((1, H)))
+            if self.per_pass_actor_head:
+                self.actor_head(jnp.zeros((self.max_think_iters, 1, H)))
+            else:
+                self.actor_head(jnp.zeros((1, H)))
             if sigmoid_head:
                 if not self.halt_q_policy:
                     self.halt_linear(jnp.zeros((1, 2 * H)))
@@ -377,7 +388,12 @@ class RegMemReadoutHaltActorValue(nn.Module):
                 params, x_next, mem_k[-1], mem_v[-1], readout_valid, cfg, d_T, x_reg.dtype,
             )
             h_ro_norm = _strat_rms_norm(h_ro, d_T, cfg.rms_norm_eps)
-            logits = h_ro_norm @ actor_p['kernel'] + actor_p['bias']
+            if self.per_pass_actor_head:
+                head_idx = jnp.minimum(i, actor_p['kernel'].shape[0] - 1)
+                k_i, b_i = actor_p['kernel'][head_idx], actor_p['bias'][head_idx]
+            else:
+                k_i, b_i = actor_p['kernel'], actor_p['bias']
+            logits = h_ro_norm @ k_i + b_i
 
             finite = (
                 jnp.all(jnp.isfinite(logits), axis=-1)

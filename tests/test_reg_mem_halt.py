@@ -635,6 +635,73 @@ def test_reg_mem_elliptical_bonus():
     assert all(bool(jnp.all(jnp.isfinite(g))) for g in jax.tree_util.tree_leaves(grads))
 
 
+def test_per_pass_actor_head_all_reg_mem_variants():
+    """Verify per_pass_actor_head=True shapes, distinct init, shared-weight equivalence,
+    strict gradient isolation to the acting pass c, and T' > T clamping across all 3 reg_mem classes."""
+    from models.reg_mem_readout_halt import RegMemReadoutHaltActorValue
+    from models.reg_mem_split_ca_halt import RegMemSplitCAHaltActorValue
+
+    B, m, n, C, A, H, T = 4, 3, 3, 4, 4, 32, 4
+    cfg = FPRMConfig(d_model=H, num_heads=4, num_layers=1, expansion=2.0, mlp_round_to=64,
+                     residual_scaling=False, xsa=True, ssmax=True, compute_dtype='float32')
+    obs = jnp.zeros((B, m * n * C), jnp.float32)
+    obs = obs.at[:, 3::C].set(1.0)  # valid_mask = 1
+
+    for cls in (RegMemHaltActorValue, RegMemReadoutHaltActorValue, RegMemSplitCAHaltActorValue):
+        common = dict(
+            m=m, n=n, config=cfg, num_registers=4, max_think_iters=T, min_think_iters=1,
+            halting=True, halt_criterion='sigmoid', halt_q_head=True, halt_q_policy=True,
+            value_iters=1, output_dim_1=A, obs_channels=C, action_head='readout',
+            cell_rope=True, has_cell_mask=True, null_mem_token=True, strat_type_dim=16, strat_v2t=False,
+        )
+        m_shared = cls(per_pass_actor_head=False, **common)
+        m_per = cls(per_pass_actor_head=True, **common)
+
+        p_shared = m_shared.init(jax.random.PRNGKey(0), obs)
+        p_per = m_per.init(jax.random.PRNGKey(0), obs)
+
+        # 1. Shapes & distinct per-pass initialization
+        ak = p_per['params']['actor_head']['kernel']
+        ab = p_per['params']['actor_head']['bias']
+        assert ak.shape == (T, H, A), (cls.__name__, ak.shape)
+        assert ab.shape == (T, A), (cls.__name__, ab.shape)
+        assert not bool(jnp.allclose(ak[0], ak[1])), f"{cls.__name__}: per-pass kernels should be distinct"
+
+        # 2. Exact equivalence when all T head slices copy the shared head
+        p_eq = jax.tree_util.tree_map(lambda x: x, p_shared)
+        p_eq['params'] = dict(p_eq['params'])
+        p_eq['params']['actor_head'] = {
+            'kernel': jnp.broadcast_to(p_shared['params']['actor_head']['kernel'][None], (T, H, A)).copy(),
+            'bias': jnp.broadcast_to(p_shared['params']['actor_head']['bias'][None], (T, A)).copy(),
+        }
+        c_steps = jnp.array([1, 2, 3, 4], jnp.int32)
+        (d_sh, v_sh), _ = m_shared.apply(p_shared, obs, halt_steps=c_steps, mutable=['intermediates'])
+        (d_eq, v_eq), _ = m_per.apply(p_eq, obs, halt_steps=c_steps, mutable=['intermediates'])
+        np.testing.assert_allclose(d_eq.logits, d_sh.logits, atol=1e-5)
+        np.testing.assert_allclose(v_eq, v_sh, atol=1e-5)
+
+        # 3. Gradient isolation: halting every sample at c=2 updates ONLY slice 1 (0-indexed)
+        c_only2 = jnp.full((B,), 2, jnp.int32)
+        def loss_c2(p):
+            (dist, _), _ = m_per.apply(p, obs, halt_steps=c_only2, mutable=['intermediates'])
+            return -jnp.mean(dist.log_prob(jnp.zeros((B,), jnp.int32)))
+
+        grads = jax.grad(loss_c2)(p_per)
+        gk = grads['params']['actor_head']['kernel']
+        gb = grads['params']['actor_head']['bias']
+        assert float(jnp.linalg.norm(gk[1])) > 0.0, f"{cls.__name__}: acting pass head must get grad"
+        assert float(jnp.linalg.norm(gb[1])) > 0.0
+        for j in (0, 2, 3):
+            assert float(jnp.linalg.norm(gk[j])) == 0.0, f"{cls.__name__}: non-acting pass {j} got non-zero grad"
+            assert float(jnp.linalg.norm(gb[j])) == 0.0
+
+        # 4. Safe clamping when evaluating at T' > T
+        m_extrap = cls(per_pass_actor_head=True, **{**common, 'max_think_iters': T + 2})
+        (d_ex, _), _ = m_extrap.apply(p_per, obs, halt_steps=jnp.full((B,), T + 2, jnp.int32), mutable=['intermediates'])
+        assert bool(jnp.all(jnp.isfinite(d_ex.logits)))
+
+
+
 
 
 

@@ -39,6 +39,7 @@ from models.fprm import FPRMConfig
 from models.fprm_mem_halt import FPRMMemHaltActorValue
 from models.reg_mem_halt import RegMemHaltActorValue
 from models.reg_mem_readout_halt import RegMemReadoutHaltActorValue
+from models.reg_mem_split_ca_halt import RegMemSplitCAHaltActorValue
 from models.transformer_baseline import TransformerActorValue
 
 
@@ -123,6 +124,8 @@ class Args:
     # 'reg_mem'      — register-memory looped actor (models/reg_mem_halt.py): static cell KV cache + N learned
     #                  registers + append-only compute KV cache, same independent FPRM critic & halting
     # 'reg_mem_readout' — reg_mem with decoupled side-channel memory-pool readout (models/reg_mem_readout_halt.py)
+    # 'reg_mem_split_ca' — reg_mem with split cell/memory query projections, 1-D temporal RoPE + learned register-ID
+    #                      PE on compute keys, pass-invariant <NULL>, and single joint softmax (models/reg_mem_split_ca_halt.py)
     # 'single_block' — FPRM core applied once (no looping)
     # 'multi_block'  — num_blocks FPRM cores without weight tying (~num_blocks x params)
     architecture: str = 'fprm_mem'
@@ -130,6 +133,7 @@ class Args:
     reg_norm: bool = False                # reg_mem: apply rms_norm to carried registers x^(c+1) after each pass
     reg_cell_conv: bool = False           # reg_mem: add residual 3x3 SAME Conv + GELU on masked cell grid before encode_cell_kv
     reg_state_gate: bool = False          # reg_mem: per-token scalar convex gate g(h) = sigmoid(u.w + b) on SA/CA/MLP residuals
+    per_pass_actor_head: bool = False     # reg_mem*: separate Dense(A) action readout head per think pass n = 1..T
     moe_num_experts: int = 0              # reg_mem: >0 enables Puigcerver Soft MoE (E routed experts + 1 always-active shared expert)
     moe_slots_per_expert: int = 1         # reg_mem (Soft MoE): slots per expert (total slots = E * slots_per_expert)
     reg_strat_type_dim: int = 0           # reg_mem: STRAT Type-subspace width d_T (0 = standard unstratified; 0 < d_T < d_model)
@@ -711,7 +715,7 @@ def main(args: Args):
 
     cap, mode = args.act_iters.split(':')
     assert mode in ('u', 'v') and int(cap) >= 1, f"act_iters must be '<C>:u' or '<C>:v', got {args.act_iters!r}"
-    args.think_cap, args.variable_budget = int(cap), args.architecture in ('fprm_mem', 'reg_mem', 'reg_mem_readout') and mode == 'v'
+    args.think_cap, args.variable_budget = int(cap), args.architecture in ('fprm_mem', 'reg_mem', 'reg_mem_readout', 'reg_mem_split_ca') and mode == 'v'
 
     args.exp_name = f"{args.wandb_name_tag + '__' if args.wandb_name_tag != '' else ''}{args.env_id}__{args.architecture}__{args.seed}__{os.path.basename(__file__)[: -len('.py')]}__{int(time.time())}"
 
@@ -836,9 +840,13 @@ def main(args: Args):
             thought_norm=args.cot_thought_norm,
             null_mem_token=args.null_mem_token,
         )
-    elif args.architecture in ('reg_mem', 'reg_mem_readout'):
+    elif args.architecture in ('reg_mem', 'reg_mem_readout', 'reg_mem_split_ca'):
         assert args.halt_clip in ('joint', 'path', 'each'), f"halt_clip must be joint, path or each, got {args.halt_clip}"
-        reg_cls = RegMemReadoutHaltActorValue if args.architecture == 'reg_mem_readout' else RegMemHaltActorValue
+        reg_cls = {
+            'reg_mem': RegMemHaltActorValue,
+            'reg_mem_readout': RegMemReadoutHaltActorValue,
+            'reg_mem_split_ca': RegMemSplitCAHaltActorValue,
+        }[args.architecture]
         actor_critic_network = reg_cls(
             halting=args.variable_budget,
             m=env.m,
@@ -880,6 +888,7 @@ def main(args: Args):
             reg_norm=args.reg_norm,
             reg_cell_conv=args.reg_cell_conv,
             reg_state_gate=args.reg_state_gate,
+            per_pass_actor_head=args.per_pass_actor_head,
             moe_num_experts=args.moe_num_experts,
             moe_slots_per_expert=args.moe_slots_per_expert,
             strat_type_dim=args.reg_strat_type_dim,
@@ -909,7 +918,7 @@ def main(args: Args):
         init_normalizer = ckpt_normalizer
 
     use_elliptical = (
-        args.architecture in ('reg_mem', 'reg_mem_readout')
+        args.architecture in ('reg_mem', 'reg_mem_readout', 'reg_mem_split_ca')
         and stochastic_halt
         and args.halt_objective == 'sql'
         and args.halt_elliptical_beta > 0.0

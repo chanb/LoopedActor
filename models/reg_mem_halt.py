@@ -770,6 +770,7 @@ class RegMemHaltActorValue(nn.Module):
     reg_norm: bool = False         # apply rms_norm to carried registers x^(c+1) at the end of each pass
     reg_cell_conv: bool = False    # add residual 3x3 SAME Conv + GELU on masked cell grid before encode_cell_kv
     reg_state_gate: bool = False   # per-token scalar convex gate g(h) = sigmoid(u.w + b) on SA/CA/MLP residuals
+    per_pass_actor_head: bool = False  # separate Dense(A) readout head per think pass n = 1..T
     moe_num_experts: int = 0       # >0: Puigcerver Soft MoE (E routed experts + 1 always-active shared expert)
     moe_slots_per_expert: int = 1  # Soft MoE: number of input/output slots per expert (total slots = E * P_s)
     strat_type_dim: int = 0        # STRAT Type-subspace width d_T (0 = standard unstratified; 0 < d_T < d_model)
@@ -840,7 +841,14 @@ class RegMemHaltActorValue(nn.Module):
             moe_num_experts=self.moe_num_experts,
             moe_slots_per_expert=self.moe_slots_per_expert,
         )
-        self.actor_head = nn.Dense(self.output_dim_1, bias_init=nn.initializers.zeros)
+        if self.per_pass_actor_head:
+            self.actor_head = nn.vmap(
+                nn.Dense,
+                variable_axes={'params': 0},
+                split_rngs={'params': True},
+            )(self.output_dim_1, bias_init=nn.initializers.zeros)
+        else:
+            self.actor_head = nn.Dense(self.output_dim_1, bias_init=nn.initializers.zeros)
 
         # Independent fixed-budget plain-FPRM critic (identical to FPRMMemHaltActorValue).
         self.critic = FPRMThinkerActorValue(
@@ -889,7 +897,10 @@ class RegMemHaltActorValue(nn.Module):
 
         if self.is_initializing():
             self.core(jnp.zeros((1, N, H), cells.dtype), cells[:1])
-            self.actor_head(jnp.zeros((1, H)))
+            if self.per_pass_actor_head:
+                self.actor_head(jnp.zeros((self.max_think_iters, 1, H)))
+            else:
+                self.actor_head(jnp.zeros((1, H)))
             if sigmoid_head:
                 if not self.halt_q_policy:
                     self.halt_linear(jnp.zeros((1, H)))
@@ -954,7 +965,12 @@ class RegMemHaltActorValue(nn.Module):
             mem_v = jax.lax.dynamic_update_slice(mem_v, yv, (0, 0, write_start, 0, 0))
 
             h_readout = x_next[:, 0]  # x^(c+1)_1
-            logits = _strat_rms_norm(h_readout, self.strat_type_dim, cfg.rms_norm_eps) @ actor_p['kernel'] + actor_p['bias']
+            if self.per_pass_actor_head:
+                head_idx = jnp.minimum(i, actor_p['kernel'].shape[0] - 1)
+                k_i, b_i = actor_p['kernel'][head_idx], actor_p['bias'][head_idx]
+            else:
+                k_i, b_i = actor_p['kernel'], actor_p['bias']
+            logits = _strat_rms_norm(h_readout, self.strat_type_dim, cfg.rms_norm_eps) @ k_i + b_i
             finite = jnp.all(jnp.isfinite(logits), axis=-1) & jnp.all(jnp.isfinite(x_next), axis=(-2, -1))
             x_next = jnp.where(finite[:, None, None], x_next, x_reg)
             if self.reg_norm:
